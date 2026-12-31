@@ -335,6 +335,20 @@
 
 <div class="credit">Photo: <a href="https://commons.wikimedia.org/wiki/File:M7_class.jpg"
   target="_blank" rel="noopener">Hafiz Issadeen</a>, CC BY 2.0</div>
+<script>
+/* a different photo on each visit: the login photo or one of the 19 train photos */
+(() => {
+  const k = Math.floor(Math.random() * 20);
+  if (k === 0) return;
+  const file = `t${String(k).padStart(2, "0")}.jpg`, ph = document.querySelector(".photo");
+  if (ph) { ph.style.backgroundImage = `url("/static/img/trains/${file}")`; ph.style.backgroundPosition = "center"; ph.setAttribute("aria-label", "A Sri Lanka Railways train"); }
+  fetch("/static/img/trains/credits.json").then((r) => r.json()).then((c) => {
+    const x = c.find((y) => y.file === file); if (!x) return;
+    const a = Object.assign(document.createElement("a"), { href: x.url, target: "_blank", rel: "noopener", textContent: x.author });
+    const el = document.querySelector(".credit"); el.textContent = "Photo: "; el.append(a, `, ${x.license}`);
+  }).catch(() => {});
+})();
+</script>
 
 <script>
 (() => {

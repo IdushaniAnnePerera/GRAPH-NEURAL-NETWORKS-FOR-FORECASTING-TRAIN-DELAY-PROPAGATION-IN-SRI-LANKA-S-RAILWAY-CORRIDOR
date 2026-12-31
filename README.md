@@ -86,14 +86,15 @@ test MAE after a report is 4.66 min (`live_config.json`).
 ## Pages
 
 * **Summary**: status counts, predicted delay at each train's final stop with its band.
+* **Login**: a different train photo (with its credit) on each visit.
 * **Trains**: search, train cards (photos shuffled on every load), Colombo Fort delay entry, then
   *+ Add delay at another main station* for a main-station report, forecast chart (forecast,
   band, carry-forward line, reported points), stop table with source, timetable and run days, stop editor
   (today only or permanent), add a train.
 * **Map**: trains on the real track (OpenStreetMap) by timetable plus forecast delay.
-* **Insights**: today's punctuality and delay hotspots (from today's forecasts), recorded punctuality trend, delay by
-  type, error by station, reliability. The CSV and PDF reports cover the viewing day only (summary, trains, and in the
-  CSV every stop's forecast, delay by type and today's hotspots).
+* **Insights**: everything is for the viewing day: punctuality, final-stop delay train by train, delay hotspots,
+  delay by service type, average delay along the line and service reliability. The CSV and PDF reports cover the
+  viewing day only (summary, trains, and in the CSV every stop's forecast, delay by type and today's hotspots).
 * **Settings**: clock and demo mode (every new sign-in starts a fresh demo at its start time and clears that day's
   reports), thresholds, password, accounts (administrators), prediction history,
   model card, photo credits.
