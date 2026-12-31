@@ -369,6 +369,8 @@
   /* ---------------- reports & sources ---------------- */
   .report .rgrp{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;flex:1 1 360px}
   .report .rgrp.off{opacity:.55}
+  .report{align-items:flex-start}
+  .report .r2btn{align-self:center}
   .report select.in{width:auto;min-width:170px}
   .reps{display:flex;gap:6px;flex-wrap:wrap;flex-basis:100%}
   .reps .rep{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 10px;border-radius:999px;
@@ -525,8 +527,6 @@
 
         <div class="card detail" id="detail">
           <h3>Selected trains</h3>
-          <p class="hint">Enter the departure delay at Colombo Fort: the model forecasts every later stop at once, using only trains that left before it.
-            When the train's actual delay is reported at a main station (Ragama, Gampaha, Veyangoda, Mirigama, Polgahawela), the live-update model re-forecasts the stops after it.</p>
           <div class="tabs" id="dtabs"></div>
           <div id="dbody"></div>
         </div>
@@ -547,7 +547,6 @@
               <span class="seg"><label><input type="radio" name="ed-scope" value="day" checked><span id="ed-today">Today only</span></label>
                 <label><input type="radio" name="ed-scope" value="permanent">Permanent timetable</label></span>
             </div>
-            <p class="note" style="margin:0 0 10px">Untick a station to skip it. Times are the scheduled arrival and departure at that station.</p>
             <table id="ed-tbl"></table>
           </div>
           <div class="ef"><div class="msg" id="ed-msg" style="flex-basis:100%"></div>
@@ -562,8 +561,6 @@
         <div class="maplay">
           <div class="card">
             <h3>Line position at <span id="maptime"></span></h3>
-            <p class="hint">Where each train is expected to be on the real track, using the timetable plus its forecast delay.
-              Click a train to open it.</p>
             <div id="map"></div>
             <p class="note" id="mapempty" style="margin:10px 0 0"></p>
           </div>
@@ -581,14 +578,11 @@
         <div class="grid2">
           <div class="card"><h3>Punctuality trend</h3>
             <div id="trend"></div></div>
-          <div class="card"><h3>Delay hotspots</h3>
-            <p class="hint">Sections where trains lose the most time, average minutes gained per run (recorded days).</p>
+          <div class="card"><h3>Delay hotspots today</h3>
             <div id="hot"></div></div>
           <div class="card"><h3>Delay by service type</h3>
-            <p class="hint">Delay at the final stop: today's forecast vs. the recorded average.</p>
             <div id="bytype"></div></div>
           <div class="card"><h3>Forecast error by station</h3>
-            <p class="hint">Measured test error (MAE) at each station: from the Colombo Fort delay only, and after a main-station report.</p>
             <div id="conf"></div></div>
         </div>
         <div class="card" style="margin-top:18px"><h3>Service reliability</h3>
@@ -649,7 +643,6 @@
             <div class="msg" id="a-msg"></div></div>
 
           <div class="card"><h3>Prediction history</h3>
-            <p class="hint">Replay the recorded days (May–July 2026) with their real delays, or try a Colombo Fort delay and a main-station report yourself.</p>
             <a class="btn red" href="#history">Open prediction history</a></div>
 
           <div class="card"><h3>Model</h3><p class="hint">The deployed forecaster.</p><dl id="s-model"></dl></div>
@@ -664,7 +657,7 @@
 </div>
 
 <script src="/static/vendor/leaflet/leaflet.js"></script>
-<script src="/static/app.js?v=1"></script>
-<script src="/static/report.js?v=1"></script>
+<script src="/static/app.js?v=2"></script>
+<script src="/static/report.js?v=2"></script>
 </body>
 </html>

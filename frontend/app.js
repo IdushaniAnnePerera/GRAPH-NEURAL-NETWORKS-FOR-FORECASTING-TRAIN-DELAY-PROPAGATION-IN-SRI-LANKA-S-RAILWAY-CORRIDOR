@@ -56,7 +56,7 @@ const toMin = (s) => { const [h, m] = String(s).split(":").map(Number); return h
 const status = (d) => d === null || d === undefined ? "none"
   : d >= S.cfg.crit ? "crit" : d > S.cfg.ontime ? "warn" : "ok";
 const STATUS_TXT = { ok: "On time", warn: "Delayed", crit: "Critical", none: "Awaiting departure" };
-const SRC_TXT = { reported: "reported", "live model": "live model", "S1 model": "S1 model", passed: "passed" };
+const SRC_TXT = { reported: "Reported", "live model": "Updated at station", "S1 model": "From Colombo Fort", passed: "Already passed" };
 const srcTag = (s) => s ? `<span class="src ${s.replace(/\s/g, "")}">${SRC_TXT[s] || esc(s)}</span>` : "";
 const SNAME = (seq) => (S.route || []).find((r) => r.seq === +seq)?.station || `S${seq}`;
 /* latest reported value carried forward along the stops (the carry-forward baseline) */
@@ -223,7 +223,7 @@ function renderSummary() {
     + rows.map((t) => {
       const p = t.predicted_final, b = t.band_final ?? 0, s = status(p), last = t.stops[t.stops.length - 1];
       const rep = t.last_reported === null ? `<span class="note">not departed</span>`
-        : `${sgn(t.last_reported)} min<br><small class="note">at ${esc(t.last_reported_at)}${t.live_update ? " · live update" : ""}</small>`;
+        : `${sgn(t.last_reported)} min<br><small class="note">at ${esc(t.last_reported_at)}${t.live_update ? " · updated" : ""}</small>`;
       const pred = p === null
         ? `<span class="note">enter its Colombo Fort departure delay</span>`
         : `<div style="display:flex;align-items:center;gap:12px">
@@ -235,7 +235,7 @@ function renderSummary() {
         <td class="route">${esc(t.origin)} → ${esc(t.terminus)}<br><small>${t.n_stops} stops</small></td>
         <td class="num">${t.sched_start} – ${t.sched_end}</td>
         <td class="num">${rep}</td><td>${pred}</td>
-        <td class="num">${p === null ? "—" : `<b>${hm(last.dep_min + p)}</b><br><small class="note">at ${esc(t.terminus)}</small>`}</td>
+        <td class="num">${p === null ? "—" : `<b>${hm(last.arr_min + p)}</b><br><small class="note">at ${esc(t.terminus)}</small>`}</td>
         <td>${chip(p)}</td></tr>`;
     }).join("");
   $("sumtbl").querySelectorAll("tr.click").forEach((r) => (r.onclick = () => openTrain(r.dataset.id)));
@@ -295,14 +295,14 @@ function renderGrid() {
   }
   $("tgrid").innerHTML = shown.map((t) => {
     const st = trainState(t, T), sel = S.sel.has(t.train_id);
-    const stTxt = st.k === "run" ? `Running · ${t.has_forecast ? sgn(st.delay) + " min" : "no S1 delay"}`
+    const stTxt = st.k === "run" ? `Running · ${t.has_forecast ? sgn(st.delay) + " min" : "delay not entered"}`
       : st.k === "pre" ? (st.mins <= 60 ? `Departs in ${st.mins} min` : `Departs ${hm(st.start)}`) : "Arrived";
-    const flag = t.custom ? "New" : t.changed_today ? "Changed today" : t.live_update ? "Live update" : "";
+    const flag = t.custom ? "New" : t.changed_today ? "Changed today" : t.live_update ? "Updated" : "";
     return `<button class="tbox${sel ? " sel" : ""}" type="button" data-id="${esc(t.train_id)}" aria-pressed="${sel}">
       ${boxTop(t, flag, `<span class="st ${st.k === "run" ? "run" : ""}"><i></i>${stTxt}</span>`)}
         <div class="pred">${t.has_forecast
-          ? `<span>Predicted arrival</span><b class="num">${hm(t.stops[t.stops.length - 1].dep_min + t.predicted_final)} <small class="pdel">${sgn(t.predicted_final)} min</small></b>`
-          : `<span>Awaiting departure</span><span class="await num">S1 delay not entered</span>`}</div>
+          ? `<span>Predicted arrival</span><b class="num">${hm(t.stops[t.stops.length - 1].arr_min + t.predicted_final)} <small class="pdel">${sgn(t.predicted_final)} min</small></b>`
+          : `<span>Awaiting departure</span><span class="await num">Station 01 delay not entered</span>`}</div>
       </div></button>`;
   }).join("") || (qActive() ? `<p class="empty">No train today matches your search.</p>`
     : `<p class="empty">No trains run today. Switch one on in the timetable below, or add a new train.</p>`);
@@ -313,8 +313,11 @@ function renderGrid() {
   }));
 }
 /* photo, number and route: shared by today's boxes and the weekday view */
+const PHOTOS = Array.from({ length: 19 }, (_, i) => `t${String(i + 1).padStart(2, "0")}.jpg`);
+for (let i = PHOTOS.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [PHOTOS[i], PHOTOS[j]] = [PHOTOS[j], PHOTOS[i]]; }
+const photoOf = (t) => { const k = (S.live?.trains || []).findIndex((x) => x.train_id === t.train_id); return PHOTOS[(k < 0 ? 0 : k) % PHOTOS.length]; };
 function boxTop(t, flag, status) {
-  const img = t.image ? `url('/static/img/trains/${esc(t.image)}'),` : "";
+  const img = `url('/static/img/trains/${photoOf(t)}'),`;
   return `<div class="ph" style="background-image:${img}url('/static/img/${TYPE_IMG[t.type] || "express"}.jpg')">
         <span class="badge">${esc(t.type)}</span>${flag ? `<span class="flag">${flag}</span>` : ""}
         <span class="tick"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg></span>
@@ -354,6 +357,7 @@ function renderDetail() {
   if (peak && (peak.seq === last.seq || peak.forecast - last.forecast < 0.5)) peak = null;   // same as the final stop: shown already
   const mains = st.filter((s) => s.main), reps = mains.filter((s) => s.reported !== null);
   const nextMain = mains.find((s) => s.reported === null && s.seq > (t.last_reported_seq || 1)) || mains.find((s) => s.reported === null);
+  const open2 = t.s1 !== null && (reps.length > 0 || S.uopen === t.train_id);
   const inp = (id, v) => `<input class="in" id="${id}" type="number" min="${lo}" max="${hi}" step="1" value="${v ?? ""}" placeholder="—">`;
   $("dbody").innerHTML = `
     <div class="dhead"><span class="tno num">${esc(t.train_no)}</span><span class="chip type">${esc(t.type)}</span>
@@ -362,37 +366,36 @@ function renderDetail() {
       <button class="btn" type="button" id="d-edit">Edit stops &amp; times</button>
       <button class="btn" type="button" id="d-off">Not running today</button></div>
     <div class="report">
-      <div class="rgrp"><h4>1 · Departure from Colombo Fort <span class="note">(minutes late; early departures down to ${lo})</span></h4>
-        <label>Colombo Fort (S1)${inp("d-s1", t.s1)}<small>scheduled ${st[0].dep}</small></label>
+      <div class="rgrp"><h4>1 · Departure Delay at Colombo Fort</h4>
+        <label>Delay (min)${inp("d-s1", t.s1)}<small>scheduled ${st[0].dep}</small></label>
         <button class="btn red" type="button" id="d-save">${t.s1 === null ? "Save &amp; forecast" : "Update"}</button>
         ${t.s1 !== null ? `<button class="linkbtn danger" type="button" id="d-s1clear">Clear reports</button>` : ""}</div>
-      <div class="rgrp${t.s1 === null ? " off" : ""}"><h4>2 · Actual delay at a main station <span class="note">(optional; updates the stops after it)</span></h4>
-        ${mains.length ? `<label>Station<select class="in" id="d-ust" ${t.s1 === null ? "disabled" : ""}>${mains.map((s) =>
-          `<option value="${s.seq}" ${nextMain && nextMain.seq === s.seq ? "selected" : ""}>S${s.seq} ${esc(s.station)}${s.reported !== null ? ` (${sgn(s.reported)})` : ""}</option>`).join("")}</select>
-          <small>${t.s1 === null ? "enter the Colombo Fort delay first" : "the latest report is used"}</small></label>
+      ${!mains.length ? "" : !open2 ? `<div class="rgrp r2btn"><button class="btn" type="button" id="d-uopen" ${t.s1 === null ? "disabled title=\"Enter the Colombo Fort delay first\"" : ""}>+ Add delay at another main station</button></div>`
+      : `<div class="rgrp"><h4>2 · Actual delay at other main station</h4>
+        <label>Station<select class="in" id="d-ust">${mains.map((s) =>
+          `<option value="${s.seq}" ${nextMain && nextMain.seq === s.seq ? "selected" : ""}>S${s.seq} ${esc(s.station)}${s.reported !== null ? ` (${sgn(s.reported)})` : ""}</option>`).join("")}</select><small>&nbsp;</small></label>
         <label>Delay (min)${inp("d-uval", null)}<small id="d-usched">&nbsp;</small></label>
-        <button class="btn" type="button" id="d-usave" ${t.s1 === null ? "disabled" : ""}>Report</button>`
-        : `<p class="note" style="margin:0">This train does not stop at a main station.</p>`}
+        <button class="btn" type="button" id="d-usave">Report</button>
         ${reps.length ? `<div class="reps">${reps.map((s) => `<span class="rep">S${s.seq} ${esc(s.station)} <b class="num">${sgn(s.reported)}</b>
-          <button class="linkbtn danger" type="button" data-unrep="${s.seq}" aria-label="Remove report at ${esc(s.station)}">×</button></span>`).join("")}</div>` : ""}</div>
+          <button class="linkbtn danger" type="button" data-unrep="${s.seq}" aria-label="Remove report at ${esc(s.station)}">×</button></span>`).join("")}</div>` : ""}</div>`}
       <span class="msg" id="d-msg"></span></div>
     ${t.has_forecast ? `<div class="stats">
       <div><b class="num">${sgn(t.last_reported)}</b><span>reported at ${esc(t.last_reported_at)}</span></div>
       <div><b class="num" style="color:${STATUS_COL[status(t.predicted_final)]}">${sgn(t.predicted_final)} <small class="note">±${f1(t.band_final)}</small></b><span>predicted at ${esc(t.terminus)}</span></div>
-      <div><b class="num">${hm(last.dep_min + t.predicted_final)}</b><span>predicted arrival at ${esc(t.terminus)}</span></div>
+      <div><b class="num">${hm(last.arr_min + t.predicted_final)}</b><span>predicted arrival at ${esc(t.terminus)}</span></div>
       ${peak ? `<div><b class="num">${sgn(peak.forecast)}</b><span>highest on the way, at ${esc(peak.station)}</span></div>` : ""}
-      <div><b class="num" style="font-size:14px">${t.live_update ? "live-update model" : "S1-only model"}</b><span>forecast from</span></div>
     </div>` : `<p class="note">Awaiting departure. The forecast for every stop appears as soon as the Colombo Fort departure delay is entered.</p>`}
     ${t.has_forecast ? `<div id="dchart"></div><div class="legend" style="margin-top:6px">
       <span><i style="background:#fff"></i>reported</span><span><i style="background:var(--red)"></i>forecast</span>
       <span><i style="background:rgba(226,35,63,.3)"></i>± measured error (test MAE at that station)</span>
       <span><i style="background:#8e98b0"></i>carry-forward (latest report kept)</span></div>` : ""}
-    <div class="stoptbl"><table><tr><th>#</th><th>Station</th><th>Arr</th><th>Dep</th><th>Delay</th><th>±</th><th>Source</th><th>Expected dep</th></tr>
+    <div class="stoptbl"><table><tr><th>#</th><th>Station</th><th>Arr</th><th>Dep</th><th>Delay</th><th>±</th><th>Source</th><th>Expected arr</th><th>Expected dep</th></tr>
       ${st.map((s) => { const d = s.reported ?? s.forecast;
         return `<tr class="${s.source === "passed" ? "passed" : ""}${s.main ? " mainst" : ""}"><td>${s.seq}</td><td>${esc(s.station)}</td><td class="num">${s.arr}</td><td class="num">${s.dep}</td>
         <td class="num">${d === null ? "—" : sgn(d)}</td>
         <td class="num">${s.band ? "±" + f1(s.band) : ""}</td><td>${s.reported !== null ? srcTag("reported") : srcTag(s.source)}</td>
-        <td class="num">${d === null ? "" : hm(s.dep_min + d)}</td></tr>`; }).join("")}</table></div>`;
+        <td class="num">${d === null ? "" : hm(s.arr_min + d)}</td><td class="num">${d === null ? "" : hm(s.dep_min + d)}</td></tr>`; }).join("")}</table></div>
+    ${t.has_forecast ? `<p class="note" style="margin:8px 0 0">Expected arrival = scheduled arrival + predicted departure delay · Expected departure = scheduled departure + predicted departure delay.</p>` : ""}`;
   if ($("dchart")) $("dchart").innerHTML = lineChart(st);
 
   const msg = (e) => { $("d-msg").className = "msg err"; $("d-msg").textContent = e.message; };
@@ -415,6 +418,7 @@ function renderDetail() {
     };
     $("d-uval").addEventListener("keydown", (e) => { if (e.key === "Enter") $("d-usave").click(); });
   }
+  if ($("d-uopen")) $("d-uopen").onclick = () => { S.uopen = t.train_id; renderDetail(); $("d-ust")?.focus(); };
   $("dbody").querySelectorAll("[data-unrep]").forEach((b) => (b.onclick = () =>
     act(api("/api/live/update", { date: S.date, train_id: t.train_id, stop: +b.dataset.unrep, delay: null }))));
   $("d-edit").onclick = () => openEditor(t.train_id);
@@ -456,7 +460,7 @@ function lineChart(st, o = {}) {
     <path d="${path(cpts)}" fill="none" stroke="#8e98b0" stroke-width="1.8" stroke-dasharray="6 5"/>
     ${apts.length ? `<path d="${path(apts)}" fill="none" stroke="#3ccf8e" stroke-width="2"/>${apts.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="2.4" fill="#3ccf8e"/>`).join("")}` : ""}
     <path d="${path(fpts)}" fill="none" stroke="var(--red)" stroke-width="2.6"/>
-    ${fc.map(([s, i]) => `<circle cx="${px(i)}" cy="${py(s.forecast)}" r="3" fill="var(--red)"><title>${esc(s.station)}: ${esc(s.source)} ${f1(s.forecast)} ± ${f1(s.band)} min</title></circle>`).join("")}
+    ${fc.map(([s, i]) => `<circle cx="${px(i)}" cy="${py(s.forecast)}" r="3" fill="var(--red)"><title>${esc(s.station)}: ${SRC_TXT[s.source] || esc(s.source)} ${f1(s.forecast)} ± ${f1(s.band)} min</title></circle>`).join("")}
     ${rep.map(([s, i]) => `<circle cx="${px(i)}" cy="${py(s.reported)}" r="6" fill="#fff" stroke="var(--red)" stroke-width="2.5"><title>${esc(s.station)}: reported ${f1(s.reported)} min</title></circle>`).join("")}
     ${xl}<text x="${L}" y="${T - 2}" font-size="10" fill="#8e98b0">min late</text></svg>`;
 }
@@ -676,7 +680,7 @@ function renderMap() {
     LM.m.invalidateSize();
     LM.layer.clearLayers();
     on.forEach(({ t, s }) => {
-      const lbl = `${esc(t.train_no)}<small>${t.has_forecast ? sgn(s.delay) + " min" : "no S1 delay"}</small>`;
+      const lbl = `${esc(t.train_no)}<small>${t.has_forecast ? sgn(s.delay) + " min" : "delay not entered"}</small>`;
       L.marker(pointAt(pos(t)), { icon: L.divIcon({ className: "tmk", html: `<i></i><span>${lbl}</span>`, iconSize: [18, 18], iconAnchor: [9, 9] }),
         title: `${t.train_no} ${t.type}`, riseOnHover: true }).on("click", () => openTrain(t.train_id)).addTo(LM.layer);
     });
@@ -684,7 +688,7 @@ function renderMap() {
   $("mapempty").textContent = on.length ? "" : `No trains on the line at ${hm(T)}.`;
 
   const row = (t, right) => `<div class="mrow${S.sel.has(t.train_id) ? " sel" : ""}"><span><b>${esc(t.train_no)}</b> <span class="note">${esc(t.type)}</span></span><span class="num">${right}</span></div>`;
-  $("mlist").innerHTML = `<h4>On the line (${on.length})</h4>${on.map(({ t, s }) => row(t, t.has_forecast ? `${sgn(s.delay)} min` : "no S1 delay")).join("") || `<p class="note">None</p>`}
+  $("mlist").innerHTML = `<h4>On the line (${on.length})</h4>${on.map(({ t, s }) => row(t, t.has_forecast ? `${sgn(s.delay)} min` : "delay not entered")).join("") || `<p class="note">None</p>`}
     <h4>Waiting to depart (${pre.length})</h4>${pre.sort((a, b) => a.s.mins - b.s.mins).map(({ t, s }) => row(t, `${hm(s.start)} · in ${s.mins} min`)).join("") || `<p class="note">None</p>`}
     <h4>Arrived (${done.length})</h4>${done.map(({ t, s }) => row(t, `${hm(s.end)}${t.has_forecast ? " · " + sgn(t.predicted_final) : ""}`)).join("") || `<p class="note">None</p>`}`;
 }
@@ -718,12 +722,26 @@ function insightData() {
     const last = t.stops[t.stops.length - 1];
     const ups = t.stops.filter((x) => x.main && x.reported !== null);
     return { t, s1: t.s1, upd: ups.length ? ups[ups.length - 1] : null,
-      arrival: t.has_forecast ? last.dep_min + t.predicted_final : null, status: STATUS_TXT[status(t.has_forecast ? t.predicted_final : null)] }; });
-  return { tr, fc, preds, daily, avgPunct, todayP, worst, n, bytype, rel, relNote, trains, hot: H.hotspots, band: H.band, mains: H.main_stops,
+      arrival: t.has_forecast ? last.arr_min + t.predicted_final : null, status: STATUS_TXT[status(t.has_forecast ? t.predicted_final : null)] }; });
+  return { tr, fc, preds, daily, avgPunct, todayP, worst, n, bytype, rel, relNote, trains, hot: todayHotspots(fc), band: H.band, mains: H.main_stops,
     delayMin: fc.length ? Math.round(preds.reduce((a, b) => a + Math.max(0, b), 0)) : null,
     avg: mean(preds), margin: fc.length ? mean(fc.map((t) => t.band_final ?? 0)) : null };
 }
 
+/* where today's trains are expected to lose time: delay gained between neighbouring
+   stations, averaged over the trains with a forecast (reported values where known) */
+function todayHotspots(fc) {
+  const seg = {};
+  fc.forEach((t) => t.stops.forEach((s, i) => {
+    const p = t.stops[i - 1];
+    if (!p || s.seq - p.seq !== 1) return;
+    const a = p.reported ?? p.forecast, b = s.reported ?? s.forecast;
+    if (a === null || b === null) return;
+    const k = `${p.station} → ${s.station}`; (seg[k] = seg[k] || []).push(b - a);
+  }));
+  return Object.entries(seg).map(([segment, g]) => ({ segment, gain: mean(g), runs: g.length }))
+    .filter((h) => h.gain > 0.05).sort((a, b) => b.gain - a.gain).slice(0, 8);
+}
 const RD = { day: "numeric", month: "short", year: "numeric" };
 /* forecast outcomes of days run on this dashboard (after the recorded data, up to today) */
 async function loadOperated() {
@@ -737,8 +755,8 @@ function renderInsights() {
   const D = insightData(), { fc, daily, avgPunct, todayP, worst } = D, H = S.hist;
   const none = "awaiting departures";
   $("ikpis").innerHTML = [
-    ["Punctuality today (forecast)", todayP === null ? "—" : `${todayP}%`, `${fc.length ? `${fc.length} trains · ` : ""}recorded average ${Math.round(avgPunct)}%`,
-      todayP === null ? "var(--navy2)" : todayP >= avgPunct ? "var(--ok)" : "var(--warn)"],
+    ["Punctuality today (forecast)", todayP === null ? "—" : `${todayP}%`, fc.length ? `${D.n.ok} of ${fc.length} forecast trains on time` : none,
+      todayP === null ? "var(--navy2)" : todayP >= 50 ? "var(--ok)" : "var(--warn)"],
     ["Delay-minutes at final stops", D.delayMin ?? "—", fc.length ? `total across ${fc.length} trains` : none, "var(--red)"],
     ["Most delayed train", worst ? esc(worst.train_no) : "—", worst ? `${sgn(worst.predicted_final)} min at ${esc(worst.terminus)}` : none, "var(--crit)"],
     ["Forecast margin at final stop", D.margin === null ? "—" : `±${f1(D.margin)}`, "average test error at the final stops, minutes", "var(--navy2)"],
@@ -768,11 +786,11 @@ function renderInsights() {
       vtip(el, `<b>${dd(x.d)}</b><div class="r"><span>On time</span>${x.p}%</div><div class="r"><span>Avg final delay</span>${f1(x.avg)} min</div>`, e); };
     svg.onmouseleave = (e) => { g.setAttribute("opacity", 0); vtip(el, "", e); }; }
 
-  const hmax = Math.max(...H.hotspots.map((h) => h.gain), 1);
-  $("hot").innerHTML = H.hotspots.map((h) => `<div style="margin-bottom:10px">
+  const hmax = Math.max(...D.hot.map((h) => h.gain), 1);
+  $("hot").innerHTML = D.hot.map((h) => `<div style="margin-bottom:10px">
       <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px"><span>${esc(h.segment)}</span><b class="num">+${f1(h.gain)} min</b></div>
       <div class="bar"><i style="width:${(100 * Math.max(0, h.gain)) / hmax}%;background:linear-gradient(90deg,var(--red3),var(--red))"></i></div></div>`).join("")
-    || `<p class="note">Not enough data.</p>`;
+    || `<p class="note">${fc.length ? "No section gains delay in today's forecasts." : "No forecasts yet today."}</p>`;
 
   const rows = D.bytype;
   const tmax = Math.max(1, ...rows.flatMap((r) => [r.today ?? 0, r.hist ?? 0]));
@@ -802,7 +820,7 @@ function renderInsights() {
     const svg = el.querySelector("svg"), g = svg.querySelector(".guide");
     svg.onmousemove = (e) => { const r = e.target.closest("[data-i]"); if (!r) { g.setAttribute("opacity", 0); return vtip(el, "", e); }
       const i = +r.dataset.i, x = b[i]; g.setAttribute("x1", px(i)); g.setAttribute("x2", px(i)); g.setAttribute("opacity", .35);
-      vtip(el, `<b>S${x.seq} ${esc(x.station)}</b><div class="r"><span>S1 model</span>±${f1(x.s1)} min</div><div class="r"><span>After a report</span>${x.live === null ? "—" : `±${f1(x.live)} min`}</div>`, e); };
+      vtip(el, `<b>S${x.seq} ${esc(x.station)}</b><div class="r"><span>From Colombo Fort</span>±${f1(x.s1)} min</div><div class="r"><span>After a report</span>${x.live === null ? "—" : `±${f1(x.live)} min`}</div>`, e); };
     svg.onmouseleave = (e) => { g.setAttribute("opacity", 0); vtip(el, "", e); }; }
 
   const rel = D.rel;
@@ -909,7 +927,7 @@ function renderReplay() {
   if (manual) {
     $("h-kpis").innerHTML = [
       ["Colombo Fort delay", `${sgn(r.s1_delay)}${unit}`, r.update_stop ? `and ${sgn(st.find((s) => s.seq === r.update_stop).forecast)} min at ${esc(SNAME(r.update_stop))}` : "entered", "var(--navy2)"],
-      [`Predicted at ${esc(last.station)}`, `${sgn(last.forecast)}${unit}`, `± ${f1(last.band)} · ${esc(last.source)}`, "var(--red)"],
+      [`Predicted at ${esc(last.station)}`, `${sgn(last.forecast)}${unit}`, `± ${f1(last.band)} · ${SRC_TXT[last.source] || esc(last.source)}`, "var(--red)"],
       ["Predicted arrival", hm(last.dep_min + last.forecast), `scheduled ${last.dep}`, "var(--navy2)"],
       ["Recorded that day", `${sgn(last.actual)}${unit}`, `left Colombo Fort ${sgn(st[0].observed)} min`, NEUTRAL_C],
     ].map(kpi).join("");
@@ -919,7 +937,7 @@ function renderReplay() {
       ["Model error", r.mae === null ? "—" : `${f1(r.mae)}${unit}`, `mean absolute error, ${r.n} stops ${at}`, "var(--red)"],
       ["Carry-forward error", r.cf_mae === null ? "—" : `${f1(r.cf_mae)}${unit}`, `baseline: stays ${sgn(r.update_stop ? st.find((s) => s.seq === r.update_stop).forecast : r.s1_delay)} min late`, NEUTRAL_C],
       ["Skill vs carry-forward", sk === null ? "—" : `${sk > 0 ? "+" : ""}${Math.round(sk * 100)}%`,
-        r.update_stop && r.s1_mae !== null ? `S1-only model on the same stops: ${f1(r.s1_mae)} min` : sk === null ? "carry-forward was exact" : sk >= 0 ? "model error lower" : "carry-forward did better on this run",
+        r.update_stop && r.s1_mae !== null ? `Colombo Fort-only forecast on the same stops: ${f1(r.s1_mae)} min` : sk === null ? "carry-forward was exact" : sk >= 0 ? "model error lower" : "carry-forward did better on this run",
         sk === null ? "var(--navy2)" : sk >= 0 ? "var(--ok)" : "var(--warn)"],
       [`At ${esc(last.station)}`, `${sgn(last.actual)}${unit}`, `recorded · model said ${sgn(last.forecast)}`, "var(--navy2)"],
     ].map(kpi).join("");
@@ -971,7 +989,7 @@ function renderClockState() {
   const c = S.clock;
   $("c-state").textContent = c.mode === "demo"
     ? `Demo clock at ${hm(nowF())}, ${c.paused ? "paused" : `running ×${c.speed}`}. Today's date stays ${dateTxt(S.date || todayISO())}.`
-    : `Following the real clock (${hm(nowF())}).`;
+    : "";
   $("c-pause").textContent = c.paused ? "Resume" : "Pause";
   $("c-pause").title = "Freeze the demo clock — trains stop moving while you explain or type in delays";
   $("c-pause").disabled = c.mode !== "demo";
@@ -1041,9 +1059,9 @@ function renderAccounts(a) {
     || `<p class="note" style="margin:0">No requests waiting.</p>`;
   $("a-users").innerHTML = a.users.map((u) => `<div class="arow" data-email="${esc(u.email)}">
       <span class="who"><b>${esc(u.name || u.email)}</b> ${u.role === "admin" ? '<span class="chip type">admin</span>' : ""}<small>${esc(u.email)}</small></span>
-      <input class="in" type="password" placeholder="New password" autocomplete="new-password" aria-label="New password for ${esc(u.email)}">
-      <button class="btn" type="button" data-pw>Set password</button>
-      ${u.email === S.me.user ? "" : `<button class="linkbtn danger" type="button" data-rm>Remove</button>`}</div>`).join("");
+      ${u.email === S.me.user ? `<span class="note">you · change your own password above</span>` : `<input class="in" type="password" placeholder="Temporary password" autocomplete="new-password" aria-label="Temporary password for ${esc(u.email)}">
+      <button class="btn" type="button" data-pw title="For someone who forgot their password">Reset password</button>
+      <button class="linkbtn danger" type="button" data-rm>Remove</button>`}</div>`).join("");
   const msg = (ok, t) => { $("a-msg").className = "msg " + (ok ? "ok" : "err"); $("a-msg").textContent = t; };
   const enc = (row) => encodeURIComponent(row.dataset.email);
   $("a-pending").querySelectorAll(".arow").forEach((row) => {
@@ -1057,7 +1075,7 @@ function renderAccounts(a) {
     };
   });
   $("a-users").querySelectorAll(".arow").forEach((row) => {
-    row.querySelector("[data-pw]").onclick = async () => {
+    if (row.querySelector("[data-pw]")) row.querySelector("[data-pw]").onclick = async () => {
       const inp = row.querySelector("input");
       try { await api(`/api/admin/users/${enc(row)}/password`, { new: inp.value }); inp.value = "";
         msg(true, `New password set for ${row.dataset.email}. Tell them to change it in Settings after signing in.`); }
@@ -1094,7 +1112,8 @@ async function loadCredits() {
     if (fresh) Object.assign(c, { mode: "demo", paused: false });
     if (c.mode === "demo" && (fresh || (!c.paused && (!c.t0 || nowF() >= 21 * 60)))) {
       Object.assign(c, { at: c.start, t0: Date.now() }); saveClock();
-    } }
+    }
+    S.freshDemo = fresh; }
   tick(); setInterval(tick, 1000);
   api("/api/auth/me").then((m) => {
     S.me = m; $("whoami").textContent = "· " + (m.name || m.user);
@@ -1110,7 +1129,9 @@ async function loadCredits() {
     [S.route, S.hist, S.line] = await Promise.all([api("/api/route"), api("/api/history"),
       fetch("/static/data/line.json").then((r) => r.json()).catch(() => null)]);
     initAddForm();
-    setLive(await api(`/api/live?date=${S.date}`));
+    // a new sign-in restarts the demo at its start time, so earlier reports of today would
+    // belong to trains that have not "departed" yet: start from a clean slate, as Start demo does
+    setLive(await api(S.freshDemo ? "/api/live/clear" : `/api/live?date=${S.date}`, S.freshDemo ? { date: S.date } : undefined));
     initSearch();
     S.lastMin = nowMin();
     setPage(S.page);

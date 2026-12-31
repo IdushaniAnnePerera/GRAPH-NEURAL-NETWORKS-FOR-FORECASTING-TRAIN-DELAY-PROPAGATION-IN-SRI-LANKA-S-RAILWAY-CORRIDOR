@@ -69,7 +69,9 @@ The server refuses to start if any of these is missing and names the missing fil
 * **Causal**: a train's forecast uses only trains that left Colombo Fort **before** it (their S1 delays, and
   their main-station reports made before that time). Entering a later train never changes an earlier one.
 * **Band**: ± the measured test MAE at that station (`station_mae.csv`), `live_test_mae` after a report.
-* **Source per stop**: `reported`, `S1 model`, `live model` or `passed`.
+* **Source per stop** (shown in plain words): *Reported*, *From Colombo Fort* (S1-only model), *Updated at station*
+  (live-update model) or *Already passed*.
+* **Expected arrival** = scheduled arrival + predicted departure delay; expected departure likewise.
 * **Timetable edits and added trains** are forecast with their real stops: for each planning call the day's
   stops are given to the predictor (under a lock). The model uses the train type, not the number, so a new
   train works if it is an up service starting at Colombo Fort between 14:50 and 20:05 with at least 4 stops.
@@ -84,12 +86,16 @@ test MAE after a report is 4.66 min (`live_config.json`).
 ## Pages
 
 * **Summary**: status counts, predicted delay at each train's final stop with its band.
-* **Trains**: search, train cards, Colombo Fort delay and main-station report entry, forecast chart (forecast,
+* **Trains**: search, train cards (photos shuffled on every load), Colombo Fort delay entry, then
+  *+ Add delay at another main station* for a main-station report, forecast chart (forecast,
   band, carry-forward line, reported points), stop table with source, timetable and run days, stop editor
   (today only or permanent), add a train.
 * **Map**: trains on the real track (OpenStreetMap) by timetable plus forecast delay.
-* **Insights**: punctuality trend, hotspots, delay by type, error by station, reliability; CSV and PDF reports.
-* **Settings**: clock and demo mode, thresholds, password, accounts (administrators), prediction history,
+* **Insights**: today's punctuality and delay hotspots (from today's forecasts), recorded punctuality trend, delay by
+  type, error by station, reliability. The CSV and PDF reports cover the viewing day only (summary, trains, and in the
+  CSV every stop's forecast, delay by type and today's hotspots).
+* **Settings**: clock and demo mode (every new sign-in starts a fresh demo at its start time and clears that day's
+  reports), thresholds, password, accounts (administrators), prediction history,
   model card, photo credits.
 * **Prediction history** (from Settings): **Replay** a recorded day with real delays, optionally with every
   train's real delay at one main station, scored against the recorded delay (MAE, carry-forward MAE, skill);

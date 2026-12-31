@@ -19,49 +19,57 @@ function saveBlob(blob, name) {
 }
 
 /* ------------------------------------------------------------------ CSV */
+/* Today's (the viewing day's) data only, as plain tables that line up in Excel:
+   a title block, then SUMMARY, TRAINS, STOP-BY-STOP, DELAY BY TYPE and HOTSPOTS. */
 function reportCSV() {
   const D = insightData(), rows = [];
   const q = (v) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   const add = (...r) => rows.push(r.map(q).join(","));
-  add("SLR Delay Forecaster daily insight report");
-  add("Line", "Colombo Fort to Rambukkana");
-  add("Date", S.date);
-  add("Dashboard time", hm(nowMin()) + (S.clock.mode === "demo" ? " (demo clock)" : ""));
-  add("Rule", ruleText());
+  const src = (s) => s.reported !== null ? "Reported" : (SRC_TXT[s.source] || "");
+  const signed = (x) => (x === null || x === undefined) ? "" : (+x).toFixed(1);
+  add("SLR Delay Forecaster - daily report");
+  add("Date", `${S.date} (${dateTxt(S.date, { weekday: "long" })})`);
+  add("Line", "Colombo Fort to Rambukkana (up)");
+  add("Report time", hm(nowMin()) + (S.clock.mode === "demo" ? " (demo clock)" : ""));
+  add("Status rule", ascii(ruleText()));
   add();
-  add("SUMMARY", "value", "note");
-  add("Trains today", D.tr.length);
-  add("With forecast", D.fc.length, "Colombo Fort delay entered");
+  add("SUMMARY");
+  add("Measure", "Value");
+  add("Trains running today", D.tr.length);
+  add("Trains with a forecast", D.fc.length);
   add("Updated from a main-station report", D.fc.filter((t) => t.live_update).length);
   add("On time", D.n.ok); add("Delayed", D.n.warn); add("Critical", D.n.crit); add("Awaiting departure", D.n.none);
-  add("Average predicted delay at final stop (min)", num(D.avg), "trains with a forecast");
-  add("Punctuality today (forecast %)", D.todayP ?? "", `recorded average ${Math.round(D.avgPunct)}%`);
+  add("Punctuality today (% of forecast trains on time)", D.todayP ?? "");
+  add("Average predicted delay at final stop (min)", num(D.avg));
   add("Delay-minutes at final stops", D.delayMin ?? "");
-  add("Most delayed train", D.worst ? D.worst.train_no : "", D.worst ? `${num(D.worst.predicted_final)} min at ${D.worst.terminus}` : "");
+  add("Most delayed train", D.worst ? `${D.worst.train_no} (${num(D.worst.predicted_final)} min at ${D.worst.terminus})` : "");
   add("Forecast margin at final stop (+/- min)", num(D.margin));
   add();
-  add("TRAINS TODAY", "type", "origin", "departs", "terminus", "scheduled at final stop",
-    "Colombo Fort delay (min)", "latest main-station report", "delay there (min)", "forecast from",
-    "predicted delay at final stop (min)", "+/- (min)", "predicted arrival", "status", "highest delay on the way (min)");
+  add("TRAINS");
+  add("Train", "Type", "From", "Departs", "To", "Scheduled arrival", "Colombo Fort delay (min)", "Latest main-station report",
+    "Delay there (min)", "Forecast based on", "Predicted delay at final stop (min)", "+/- (min)", "Expected arrival", "Status");
   D.trains.forEach(({ t, s1, upd, arrival, status }) => add(t.train_no, t.type, t.origin, t.sched_start, t.terminus, t.sched_end,
-    num(s1), upd ? upd.station : "", upd ? num(upd.reported) : "", t.has_forecast ? (t.live_update ? "live-update model" : "S1-only model") : "",
-    num(t.predicted_final), num(t.band_final), arrival === null ? "" : hm(arrival), status, num(t.predicted_peak)));
+    signed(s1), upd ? upd.station : "", upd ? signed(upd.reported) : "",
+    t.has_forecast ? (t.live_update ? `${t.last_reported_at} report` : "Colombo Fort delay") : "",
+    signed(t.predicted_final), num(t.band_final), arrival === null ? "" : hm(arrival), status));
   add();
-  add("DELAY BY SERVICE TYPE", "today forecast avg (min)", "trains today", "recorded avg (min)");
-  D.bytype.forEach((r) => add(r.ty, num(r.today), r.nToday, num(r.hist)));
+  add("STOP-BY-STOP FORECAST (trains with a forecast)");
+  add("Train", "Stop no", "Station", "Scheduled arrival", "Scheduled departure", "Delay (min)", "+/- (min)", "Source", "Expected arrival", "Expected departure");
+  D.trains.filter(({ t }) => t.has_forecast).forEach(({ t }) => t.stops.forEach((s) => {
+    const d = s.reported ?? s.forecast;
+    add(t.train_no, s.seq, s.station, s.arr, s.dep, signed(d), num(s.band), src(s),
+      d === null ? "" : hm(s.arr_min + d), d === null ? "" : hm(s.dep_min + d));
+  }));
   add();
-  add("DELAY HOTSPOTS", "avg minutes gained per run", "runs");
-  D.hot.forEach((h) => add(ascii(h.segment), num(h.gain, 2), h.runs));
+  add("DELAY BY TRAIN TYPE (today)");
+  add("Type", "Trains with a forecast", "Average predicted delay at final stop (min)");
+  D.bytype.forEach((r) => add(r.ty, r.nToday, num(r.today)));
   add();
-  add("PUNCTUALITY TREND (recorded)", "on time %", "avg final delay (min)", "services");
-  D.daily.forEach((x) => add(x.d, x.p, num(x.avg), x.n));
-  add();
-  add("FORECAST ERROR BY STATION (test MAE)", "S1-only model +/- min", "after a main-station report +/- min");
-  D.band.forEach((b) => add(`S${b.seq} ${b.station}`, num(b.s1, 2), num(b.live, 2)));
-  add();
-  add("SERVICE RELIABILITY (recorded)", "type", "runs", "on time %", "critical %", "avg final delay (min)", "90% within (min)", "worst (min)");
-  D.rel.forEach((r) => add(r.no, r.type, r.n, r.ot, r.crit, num(r.avg), num(r.p90), num(r.worst)));
-  saveBlob(new Blob(["﻿" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" }), `slrdf_insights_${stamp()}.csv`);
+  add("DELAY HOTSPOTS (today's forecasts)");
+  add("Section", "Average delay gained (min)", "Trains");
+  if (D.hot.length) D.hot.forEach((h) => add(ascii(h.segment), num(h.gain, 2), h.runs));
+  else add("none yet", "", "");
+  saveBlob(new Blob(["\ufeff" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" }), `slrdf_report_${stamp()}.csv`);
 }
 
 /* ------------------------------------------------------- light charts */
@@ -91,66 +99,6 @@ function chartTrains(D) {           // predicted delay at final stop, per train 
     s += tx(x + w / 2, H - B + 38, t.type, `font-size="11" text-anchor="middle" fill="${RC.muted}"`);
   });
   s += tx(L, 14, "minutes late at final stop (bar), +/- measured error (line); dashed: on-time and critical limits", `font-size="12" fill="${RC.muted}"`);
-  return svgWrap(W, H, s);
-}
-
-function chartTrend(D) {
-  const d = D.daily, W = 1000, H = 330, L = 56, R = 16, T = 16, B = 40, n = d.length;
-  const px = (i) => L + (i / Math.max(1, n - 1)) * (W - L - R), py = (v) => T + (1 - v / 100) * (H - T - B);
-  let s = yAxis(L, R, W, py, [0, 25, 50, 75, 100], (v) => v + "%");
-  s += `<line x1="${L}" x2="${W - R}" y1="${py(D.avgPunct)}" y2="${py(D.avgPunct)}" stroke="${RC.navy}" stroke-dasharray="6 5"/>`;
-  s += tx(W - R, py(D.avgPunct) - 6, `average ${Math.round(D.avgPunct)}%`, `font-size="12" text-anchor="end" fill="${RC.navy}"`);
-  s += `<path d="${d.map((x, i) => `${i ? "L" : "M"}${px(i)},${py(x.p)}`).join("")}" fill="none" stroke="${RC.red}" stroke-width="3"/>`;
-  s += d.map((x, i) => `<circle cx="${px(i)}" cy="${py(x.p)}" r="3.5" fill="${RC.red}"/>`).join("");
-  if (D.todayP !== null) s += tx(L + 6, T + 14, `today (forecast): ${D.todayP}%`, `font-size="13" font-weight="700" fill="${RC.ink}"`);
-  [0, Math.floor(n / 4), Math.floor(n / 2), Math.floor((3 * n) / 4), n - 1].forEach((i) => d[i] && (s += tx(px(i), H - 14, d[i].d.slice(5), `font-size="12" text-anchor="middle" fill="${RC.muted}"`)));
-  return svgWrap(W, H, s);
-}
-
-function chartTypes(D) {
-  const r = D.bytype, W = 1000, H = 300, L = 56, R = 16, T = 30, B = 40;
-  const ym = niceMax(Math.max(1, ...r.flatMap((x) => [x.today ?? 0, x.hist ?? 0])) * 1.08, 10);
-  const py = (v) => T + (1 - Math.max(0, v) / ym) * (H - T - B), gw = (W - L - R) / r.length;
-  let s = yAxis(L, R, W, py, ticksTo(ym), (v) => v.toFixed(0));
-  r.forEach((x, i) => {
-    [[x.today, RC.red, "today"], [x.hist, RC.light, "recorded"]].forEach(([v, c], k) => {
-      const bx = L + i * gw + gw * 0.2 + k * gw * 0.31, w = gw * 0.28;
-      if (v === null) { s += tx(bx + w / 2, py(0) - 8, "n/a", `font-size="12" text-anchor="middle" fill="${RC.muted}"`); return; }
-      s += `<rect x="${bx}" y="${py(v)}" width="${w}" height="${py(0) - py(v)}" fill="${c}" rx="3"/>`;
-      s += tx(bx + w / 2, py(v) - 6, v.toFixed(1), `font-size="13" font-weight="700" text-anchor="middle" fill="${RC.ink}"`);
-    });
-    s += tx(L + i * gw + gw / 2, H - 14, x.ty, `font-size="14" font-weight="700" text-anchor="middle" fill="${RC.ink}"`);
-  });
-  s += `<rect x="${W - 260}" y="6" width="12" height="12" fill="${RC.red}"/>` + tx(W - 242, 17, "today (forecast)", `font-size="12" fill="${RC.ink}"`);
-  s += `<rect x="${W - 130}" y="6" width="12" height="12" fill="${RC.light}"/>` + tx(W - 112, 17, "recorded avg", `font-size="12" fill="${RC.ink}"`);
-  return svgWrap(W, H, s);
-}
-
-function chartHot(D) {
-  const h = D.hot.slice(0, 8), W = 1000, row = 36, H = Math.max(80, h.length * row + 20), L = 340, R = 90;
-  const mx = Math.max(0.1, ...h.map((x) => x.gain));
-  let s = "";
-  h.forEach((x, i) => {
-    const y = 10 + i * row, w = ((W - L - R) * Math.max(0, x.gain)) / mx;
-    s += tx(L - 12, y + 19, x.segment, `font-size="13" text-anchor="end" fill="${RC.ink}"`);
-    s += `<rect x="${L}" y="${y + 6}" width="${W - L - R}" height="18" fill="#f3f4f6" rx="4"/><rect x="${L}" y="${y + 6}" width="${w}" height="18" fill="${RC.red}" rx="4"/>`;
-    s += tx(L + w + 8, y + 20, `+${x.gain.toFixed(2)} min`, `font-size="13" font-weight="700" fill="${RC.ink}"`);
-  });
-  return svgWrap(W, H, s);
-}
-
-function chartBand(D) {
-  const b = D.band, W = 1000, H = 280, L = 56, R = 16, T = 24, B = 40, n = b.length;
-  const ym = niceMax(Math.max(...b.map((x) => Math.max(x.s1 ?? 0, x.live ?? 0))), 2);
-  const px = (i) => L + (i / Math.max(1, n - 1)) * (W - L - R), py = (v) => T + (1 - v / ym) * (H - T - B);
-  let s = yAxis(L, R, W, py, [0, ym / 2, ym], (v) => "+/-" + v.toFixed(0));
-  const line = (k) => b.map((x, i) => [x[k], i]).filter(([v]) => v !== null);
-  const path = (pts) => pts.map(([v, i], k) => `${k ? "L" : "M"}${px(i)},${py(v)}`).join("");
-  s += `<path d="${path(line("s1"))}" fill="none" stroke="${RC.red}" stroke-width="3"/>`;
-  s += `<path d="${path(line("live"))}" fill="none" stroke="${RC.navy}" stroke-width="3" stroke-dasharray="7 4"/>`;
-  b.forEach((x, i) => D.mains.includes(x.seq) && (s += tx(px(i), H - 14, `S${x.seq}`, `font-size="12" text-anchor="middle" fill="${RC.muted}"`)));
-  s += `<rect x="${W - 420}" y="6" width="12" height="4" fill="${RC.red}"/>` + tx(W - 402, 12, "from the Colombo Fort delay", `font-size="12" fill="${RC.ink}"`);
-  s += `<rect x="${W - 210}" y="6" width="12" height="4" fill="${RC.navy}"/>` + tx(W - 192, 12, "after a main-station report", `font-size="12" fill="${RC.ink}"`);
   return svgWrap(W, H, s);
 }
 
@@ -211,7 +159,7 @@ async function reportPDF() {
   doc.setFillColor(...hex("#0b1430")); doc.rect(0, 0, PW, 30, "F");
   doc.setFillColor(...hex(RC.red)); doc.rect(0, 30, PW, 1.4, "F");
   doc.setFont("helvetica", "bold"); doc.setFontSize(17); doc.setTextColor(255, 255, 255);
-  text("Daily insight report", M, 13);
+  text("Daily delay report", M, 13);
   doc.setFont("helvetica", "normal"); doc.setFontSize(9.5); doc.setTextColor(214, 219, 231);
   text(`Colombo Fort to Rambukkana  |  ${dateTxt(S.date, { weekday: "long", day: "numeric", month: "long", year: "numeric" })}  |  at ${hm(nowMin())}${S.clock.mode === "demo" ? " (demo clock)" : ""}`, M, 20.5);
   text("GATv2-GRU delay forecasts (the model predicts the departure delay at each stop)", M, 26);
@@ -222,7 +170,7 @@ async function reportPDF() {
     ["On time", String(D.n.ok), `up to ${S.cfg.ontime} min late`, RC.ok], ["Delayed", String(D.n.warn), `over ${S.cfg.ontime}, under ${S.cfg.crit} min`, RC.warn],
     ["Critical", String(D.n.crit), `${S.cfg.crit} min or more`, RC.crit],
     ["Average delay", D.avg === null ? "-" : `${num(D.avg)} min`, "at final stop"],
-    ["Punctuality", D.todayP === null ? "-" : `${D.todayP}%`, `recorded avg ${Math.round(D.avgPunct)}%`],
+    ["Punctuality", D.todayP === null ? "-" : `${D.todayP}%`, D.fc.length ? `${D.n.ok} of ${D.fc.length} on time` : "no forecasts yet"],
     ["Most delayed", D.worst ? D.worst.train_no : "-", D.worst ? `${num(D.worst.predicted_final)} min at ${D.worst.terminus}` : "awaiting departures"],
     ["Forecast margin", D.margin === null ? "-" : `+/-${num(D.margin)} min`, "avg test error at final stops"]];
   const tw = (CW - 3 * 3) / 4, th = 19;
@@ -245,23 +193,13 @@ async function reportPDF() {
       arrival === null ? "-" : hm(arrival), { v: status, c: RSTAT[status], b: 1 }]),
     [15, 23, 26, 16, 27, 30, 21, CW - 158]);
 
-  doc.addPage(); y = M;
-  await section("Punctuality trend", "Share of services on time at their final stop, last 30 recorded days (May-Jul 2026, actual).", chartTrend(D));
-  await section("Delay by service type", "Average delay at the final stop: today's forecast vs. the recorded average (minutes).", chartTypes(D));
-  await section("Delay hotspots", "Sections where trains lose the most time: average minutes gained per run (recorded days).", chartHot(D));
-  await section("Forecast error by station", "Test MAE at each station (minutes): from the Colombo Fort delay only, and after a main-station report.", chartBand(D));
-  h2("Service reliability", D.relNote);
-  table(["Service", "Type", "Runs", "On time", "Critical", "Avg final", "90% within", "Worst"],
-    D.rel.map((r) => [{ v: r.no, b: 1 }, r.type, r.n, { v: r.ot + "%", c: r.ot >= 70 ? RC.ok : r.ot >= 40 ? RC.warn : RC.crit, b: 1 },
-      r.crit + "%", `${num(r.avg)} min`, `${num(r.p90)} min`, `${num(r.worst)} min`]), [28, 28, 16, 20, 20, 24, 24, CW - 160]);
-
   const pages = doc.getNumberOfPages();
   for (let i = 1; i <= pages; i++) {
     doc.setPage(i); doc.setFont("helvetica", "normal"); doc.setFontSize(7.5); color(RC.muted);
     text(ascii(ruleText()), M, PH - 8);
     text(`Page ${i} of ${pages}`, PW - M, PH - 8, { align: "right" });
   }
-  doc.save(`slrdf_insights_${stamp()}.pdf`);
+  doc.save(`slrdf_report_${stamp()}.pdf`);
 }
 
 function bindReports() {
