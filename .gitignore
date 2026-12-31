@@ -1,0 +1,11 @@
+reference/
+state/
+.env
+.secret
+users.json
+requests.json
+revoked.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
