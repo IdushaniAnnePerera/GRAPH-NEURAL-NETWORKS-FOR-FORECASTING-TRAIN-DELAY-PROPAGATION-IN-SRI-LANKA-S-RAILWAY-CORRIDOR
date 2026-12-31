@@ -1,0 +1,1118 @@
+/* SLR Delay Forecaster operations dashboard: single-page client, no build step, no CDN.
+ *
+ * Live operation: the operator enters each train's departure delay at Colombo
+ * Fort (S1); the GATv2-GRU model forecasts every later stop at once. When the
+ * train's actual delay is reported at a main station (S9 Ragama, S15 Gampaha,
+ * S20 Veyangoda, S26 Mirigama, S34 Polgahawela) the live-update model
+ * re-forecasts the stops after it. Forecasts only use trains that left earlier.
+ * The dashboard clock follows real time, or a demo clock set in Settings.
+ */
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const PAGES = { history: "Prediction history", summary: "Summary", trains: "Trains", map: "Map", insights: "Insights", settings: "Settings" };
+const TYPE_IMG = { express: "express", "semi-express": "semi-express", slow: "slow" };
+const WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MAIN = [1, 2, 9, 15, 20, 26, 32, 34, 38];
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("slrdf." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("slrdf." + k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+const S = {
+  info: null, route: null, hist: null, live: null, liveKey: "", date: null,
+  sel: new Set(), touched: false, focus: null, page: null, lastMin: -1,
+  cfg: Object.assign({ ontime: 5, crit: 15, home: "summary" }, store.get("cfg", {})),
+  clock: Object.assign({ mode: "live", start: 930, speed: 10, at: 930, t0: 0, paused: false }, store.get("clock", {})),
+  draft: null, editing: null, me: null, opr: null, oprKey: "",
+  q: { no: "", time: "", day: "today" },          // Trains page search
+  h: { days: null, date: null, svc: null, train: null, res: null, mode: "replay", stop: null, manual: null },
+};
+
+/* ------------------------------------------------------------------ api */
+async function api(path, body, method) {
+  const opt = body !== undefined ? { method: method || "POST", headers: { "Content-Type": "application/json" },
+                                     body: JSON.stringify(body) } : { method: method || "GET" };
+  const r = await fetch(path, opt);
+  if (r.status === 401 && !path.startsWith("/api/auth/password")) {
+    location.replace("/login"); throw new Error("not signed in");
+  }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const d = j.detail;
+    throw new Error(typeof d === "string" ? d : Array.isArray(d) ? d.map((x) => x.msg).join("; ") : `${r.status} ${r.statusText}`);
+  }
+  return j;
+}
+
+/* ------------------------------------------------------------- helpers */
+const f1 = (x) => (x === null || x === undefined || Number.isNaN(x)) ? "—" : (+x).toFixed(1);
+const sgn = (x) => (x === null || x === undefined) ? "—" : (x > 0 ? "+" : "") + f1(x);
+const hm = (m) => { m = ((Math.floor(m) % 1440) + 1440) % 1440;
+  return String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"); };
+const toMin = (s) => { const [h, m] = String(s).split(":").map(Number); return h * 60 + m; };
+const status = (d) => d === null || d === undefined ? "none"
+  : d >= S.cfg.crit ? "crit" : d > S.cfg.ontime ? "warn" : "ok";
+const STATUS_TXT = { ok: "On time", warn: "Delayed", crit: "Critical", none: "Awaiting departure" };
+const SRC_TXT = { reported: "reported", "live model": "live model", "S1 model": "S1 model", passed: "passed" };
+const srcTag = (s) => s ? `<span class="src ${s.replace(/\s/g, "")}">${SRC_TXT[s] || esc(s)}</span>` : "";
+const SNAME = (seq) => (S.route || []).find((r) => r.seq === +seq)?.station || `S${seq}`;
+/* latest reported value carried forward along the stops (the carry-forward baseline) */
+const carry = (st) => { let v = null; return st.map((s) => (v = s.reported ?? v)); };
+const STATUS_COL = { ok: "var(--ok)", warn: "var(--warn)", crit: "var(--crit)", none: "rgba(255,255,255,.18)" };
+const chip = (d) => { const s = status(d); return `<span class="chip ${s}">${STATUS_TXT[s]}</span>`; };
+const mean = (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+const pct = (a, b) => b ? Math.round((100 * a) / b) : 0;
+const quant = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
+const kpi = ([k, v, s, c]) => `<div class="kpi" style="--k:${c}"><span>${k}</span><b class="num">${v}</b><small>${s}</small></div>`;
+const todayISO = () => { const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+const dateTxt = (iso, o = { weekday: "short", day: "numeric", month: "short" }) =>
+  new Date(iso + "T00:00:00").toLocaleDateString(undefined, o);
+
+/* ---------------------------------------------------------------- clock */
+function nowF() {
+  const c = S.clock;
+  if (c.mode !== "demo") { const d = new Date(); return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60; }
+  const m = c.paused ? c.at : c.at + ((Date.now() - c.t0) / 60000) * c.speed;
+  return Math.min(1439.99, m);
+}
+const nowMin = () => Math.floor(nowF());
+function saveClock() { store.set("clock", S.clock); }
+
+function tick() {
+  const f = nowF(), sec = Math.floor((f % 1) * 60), c = S.clock;
+  $("clk").textContent = `${hm(f)}:${String(sec).padStart(2, "0")}`;
+  const m = $("clkmode"); m.className = "live " + (c.mode === "demo" ? "demo" : "on");
+  m.innerHTML = c.mode === "demo" ? `<i></i>DEMO ×${c.speed}${c.paused ? " · PAUSED" : ""}` : "<i></i>";
+  if (todayISO() !== S.date && S.date) { newDay(); return; }
+  if (Math.floor(f) !== S.lastMin) { S.lastMin = Math.floor(f); onMinute(); }
+}
+/* a new calendar day starts with a clean slate: nothing selected, empty report boxes */
+function newDay() {
+  S.date = todayISO(); S.sel = new Set(); S.touched = false; S.focus = null;
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  loadLive();
+}
+function onMinute() {
+  if (!S.live) return;
+  if (!S.touched) S.sel = activeIds();
+  if (S.page === "summary") renderSummary();
+  else if (S.page === "trains") renderGrid();
+  else if (S.page === "map") renderMap();
+  else if (S.page === "settings") renderClockState();
+}
+
+/* ------------------------------------------------- train position logic */
+const running = () => (S.live?.trains || []).filter((t) => t.runs);
+const byId = (id) => S.live.trains.find((t) => t.train_id === id);
+function delayAt(t, i) {
+  const s = t.stops[i];
+  return s.reported ?? s.forecast ?? t.last_reported ?? 0;   // no S1 delay yet: assume on time
+}
+function trainState(t, T) {
+  const n = t.stops.length, start = t.start_min + delayAt(t, 0), end = t.end_min + delayAt(t, n - 1);
+  if (T < start) return { k: "pre", mins: Math.round(start - T), start };
+  if (T > end) return { k: "done", end };
+  let d = delayAt(t, 0);
+  for (let i = 0; i < n; i++) { if (t.stops[i].dep_min + delayAt(t, i) <= T) d = delayAt(t, i); else break; }
+  return { k: "run", delay: d };
+}
+/* red by default: on the line, or departing within the next hour */
+function isActive(t, T) { const s = trainState(t, T); return s.k === "run" || (s.k === "pre" && s.mins <= 60); }
+const activeIds = () => new Set(running().filter((t) => isActive(t, nowMin())).map((t) => t.train_id));
+const busy = () => $("editor").open ||
+  ["dbody", "ttbl"].some((id) => $(id).contains(document.activeElement) && ["INPUT", "SELECT"].includes(document.activeElement.tagName));
+
+/* --------------------------------------------------------------- shell */
+function setPage(p) {
+  if (!PAGES[p]) p = S.cfg.home;
+  S.page = p;
+  document.querySelectorAll(".page").forEach((el) => el.classList.toggle("on", el.id === "page-" + p));
+  const navP = p === "history" ? "settings" : p;      // opened from Settings
+  document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("on", a.dataset.page === navP));
+  $("ptitle").textContent = PAGES[p];
+  $("app").classList.remove("navopen");
+  window.scrollTo(0, 0);
+  render();
+}
+window.addEventListener("hashchange", () => setPage(location.hash.slice(1)));
+
+$("collapse").onclick = () => {
+  const c = !$("app").classList.contains("collapsed");
+  $("app").classList.toggle("collapsed", c); store.set("collapsed", c);
+  $("collapse").setAttribute("aria-label", c ? "Expand sidebar" : "Collapse sidebar");
+  $("collapse").querySelector(".lbl").textContent = c ? "Expand" : "Collapse";
+};
+if (store.get("collapsed", false)) $("collapse").onclick();
+$("burger").onclick = () => $("app").classList.toggle("navopen");
+document.addEventListener("click", (e) => {
+  if ($("app").classList.contains("navopen") && !e.target.closest(".side,.burger")) $("app").classList.remove("navopen");
+});
+
+/* ------------------------------------------------------------- loading */
+function setLive(r) {
+  const key = JSON.stringify(r);
+  if (key === S.liveKey) return false;
+  const first = !S.live;
+  S.live = r; S.liveKey = key;
+  const ids = new Set(running().map((t) => t.train_id));
+  if (first || !S.touched) S.sel = activeIds();
+  S.sel = new Set([...S.sel].filter((id) => ids.has(id)));
+  if (r.weekday !== S.wd) { S.wd = r.weekday; fillDays(); }
+  return true;
+}
+async function loadLive() {
+  try { if (setLive(await api(`/api/live?date=${S.date}`))) render(); $("banner").textContent = ""; }
+  catch (e) { $("banner").textContent = e.message; }
+}
+setInterval(() => { if (S.date && !document.hidden && !busy()) loadLive(); }, 15000);
+
+function headerSub() {
+  if (!S.live) return "loading…";
+  const tr = running(), fc = tr.filter((t) => t.has_forecast).length;
+  return `${dateTxt(S.date, { weekday: "short", day: "numeric", month: "short", year: "numeric" })} · ${tr.length} trains today · ${fc} forecast`;
+}
+
+function render() {
+  $("psub").textContent = headerSub();
+  if (S.page === "settings") return renderSettings();
+  if (S.page === "history") return renderHistory();
+  if (!S.live) return;
+  ({ summary: renderSummary, trains: renderTrains, map: renderMap, insights: renderInsights })[S.page]?.();
+}
+
+/* ============================================================ SUMMARY */
+function renderSummary() {
+  const T = nowMin(), tr = running(), fc = tr.filter((t) => t.has_forecast);
+  const n = { ok: 0, warn: 0, crit: 0, none: tr.length - fc.length };
+  fc.forEach((t) => n[status(t.predicted_final)]++);
+  const avg = mean(fc.map((t) => t.predicted_final));
+  const worst = fc.reduce((a, t) => (!a || t.predicted_final > a.predicted_final ? t : a), null);
+  const onLine = tr.filter((t) => trainState(t, T).k === "run").length;
+  const share = (k) => fc.length ? `${pct(n[k], fc.length)}% · ` : "";
+
+  $("kpis").innerHTML = [
+    ["Total trains", tr.length, `running today · ${onLine} on the line now`, "var(--navy2)"],
+    ["On time", n.ok, `${share("ok")}up to ${S.cfg.ontime} min late`, "var(--ok)"],
+    ["Delayed", n.warn, `${share("warn")}over ${S.cfg.ontime}, under ${S.cfg.crit} min`, "var(--warn)"],
+    ["Critical", n.crit, `${share("crit")}${S.cfg.crit} min late or more`, "var(--crit)"],
+    ["Average delay", avg === null ? "—" : `${f1(avg)}<small style="display:inline;font-size:14px"> min</small>`,
+      worst ? `at final stop · worst ${esc(worst.train_no)} ${sgn(worst.predicted_final)}` : "no forecasts yet", "var(--red)"],
+    ["Awaiting departure", n.none, `no Colombo Fort delay entered yet`, "#8e98b0"],
+  ].map(kpi).join("");
+
+  const nLive = fc.filter((t) => t.live_update).length;
+  $("splithint").textContent = fc.length
+    ? `${fc.length} of ${tr.length} trains forecast from their Colombo Fort delay`
+      + (nLive ? `, ${nLive} updated from a main-station report` : "") + `; ${n.none} awaiting departure.`
+    : "";
+  $("split").innerHTML = ["ok", "warn", "crit", "none"].map((k) =>
+    `<i style="width:${(100 * n[k]) / Math.max(1, tr.length)}%;background:${STATUS_COL[k]}" title="${STATUS_TXT[k]}: ${n[k]}"></i>`).join("");
+  $("splitlegend").innerHTML = ["ok", "warn", "crit", "none"].map((k) =>
+    `<span><i style="background:${STATUS_COL[k]}"></i>${STATUS_TXT[k]} ${n[k]}</span>`).join("");
+
+  const rows = [...fc].sort((a, b) => b.predicted_final - a.predicted_final)
+    .concat(tr.filter((t) => !t.has_forecast).sort((a, b) => a.start_min - b.start_min));
+  const max = Math.max(S.cfg.crit * 1.4, ...fc.map((t) => t.predicted_final + (t.band_final ?? 0)));
+  $("sumtbl").innerHTML = `<tr><th>Train</th><th>Route</th><th>Scheduled</th><th>Reported delay</th>
+      <th style="min-width:210px">Predicted delay at final stop</th><th>Expected at final stop</th><th>Status</th></tr>`
+    + rows.map((t) => {
+      const p = t.predicted_final, b = t.band_final ?? 0, s = status(p), last = t.stops[t.stops.length - 1];
+      const rep = t.last_reported === null ? `<span class="note">not departed</span>`
+        : `${sgn(t.last_reported)} min<br><small class="note">at ${esc(t.last_reported_at)}${t.live_update ? " · live update" : ""}</small>`;
+      const pred = p === null
+        ? `<span class="note">enter its Colombo Fort departure delay</span>`
+        : `<div style="display:flex;align-items:center;gap:12px">
+          <div class="bar" style="flex:1"><i style="width:${(100 * Math.max(0, p)) / max}%;background:${STATUS_COL[s]}"></i>
+            ${b ? `<em style="left:${(100 * Math.max(0, p - b)) / max}%;width:${(100 * (Math.min(max, p + b) - Math.max(0, p - b))) / max}%"></em>` : ""}</div>
+          <b class="num" style="min-width:86px">${sgn(p)} <small class="note">±${f1(b)}</small></b></div>`;
+      return `<tr class="click" data-id="${esc(t.train_id)}">
+        <td><div class="tno num">${esc(t.train_no)}</div><span class="chip type">${esc(t.type)}</span></td>
+        <td class="route">${esc(t.origin)} → ${esc(t.terminus)}<br><small>${t.n_stops} stops</small></td>
+        <td class="num">${t.sched_start} – ${t.sched_end}</td>
+        <td class="num">${rep}</td><td>${pred}</td>
+        <td class="num">${p === null ? "—" : `<b>${hm(last.dep_min + p)}</b><br><small class="note">at ${esc(t.terminus)}</small>`}</td>
+        <td>${chip(p)}</td></tr>`;
+    }).join("");
+  $("sumtbl").querySelectorAll("tr.click").forEach((r) => (r.onclick = () => openTrain(r.dataset.id)));
+  const off = S.live.trains.filter((t) => !t.runs);
+  $("sumoff").textContent = off.length ? `Not running today: ${off.map((t) => t.train_no).join(", ")}.` : "";
+}
+
+function openTrain(id) {
+  S.sel.add(id); S.touched = true; S.focus = id;
+  location.hash = "#trains";
+  setTimeout(() => $("detail").scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+}
+
+/* ============================================================= TRAINS */
+function renderTrains() { renderGrid(); if (!busy()) { renderDetail(); renderTT(); } }
+
+/* ---- search: train number, time, and day of the week (usual schedule) */
+const WDL1 = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const qDay = () => (S.q.day === "today" || !S.live || +S.q.day === S.live.weekday ? null : +S.q.day);
+const qActive = () => !!(S.q.no || S.q.time || qDay() !== null);
+const SOON = 30;    // a time search also finds trains departing up to 30 min later
+function matchQ(t) {
+  if (S.q.no && !t.train_no.toLowerCase().includes(S.q.no.toLowerCase())) return false;
+  if (S.q.time) { const m = toMin(S.q.time); if (!(t.start_min <= m + SOON && m <= t.end_min)) return false; }
+  return true;
+}
+const byTime = (a, b) => S.q.time ? Math.abs(a.start_min - toMin(S.q.time)) - Math.abs(b.start_min - toMin(S.q.time)) : a.start_min - b.start_min;
+function fillDays() {
+  const wd = S.live.weekday;
+  if (S.q.day !== "today" && +S.q.day === wd) S.q.day = "today";
+  $("q-day").innerHTML = `<option value="today">Today (${WDL1[wd]})</option>` +
+    WDL1.map((d, i) => i === wd ? "" : `<option value="${i}">${d}s</option>`).join("");
+  $("q-day").value = S.q.day;
+}
+function initSearch() {
+  const go = () => { S.q = { no: $("q-no").value.trim(), time: $("q-time").value, day: $("q-day").value }; renderGrid(); renderTT(); };
+  $("q-no").addEventListener("input", go); $("q-time").addEventListener("input", go); $("q-day").addEventListener("change", go);
+  $("q-clear").onclick = () => { $("q-no").value = ""; $("q-time").value = ""; $("q-day").value = "today"; go(); };
+}
+
+function renderGrid() {
+  const T = nowMin(), tr = running(), act = activeIds(), day = qDay();
+  $("q-clear").disabled = !qActive();
+  if (day !== null) return renderDayGrid(day);
+  const shown = tr.filter(matchQ).sort(byTime);
+  if (qActive()) {
+    $("tcount").textContent = `${shown.length} of ${tr.length} trains today match`;
+    $("tnote").textContent = [S.q.no && `number “${S.q.no}”`,
+      S.q.time && `on the line at ${S.q.time} or departing by ${hm(toMin(S.q.time) + SOON)}`].filter(Boolean).join(" · ");
+  } else {
+    $("tcount").textContent = `${tr.length} trains today · ${S.sel.size} selected`;
+    if (act.size) $("tnote").textContent = `— ${act.size} running or departing within the hour at ${hm(T)}`;
+    else {
+      const next = tr.filter((t) => t.start_min > T).sort((a, b) => a.start_min - b.start_min)[0];
+      $("tnote").textContent = `— no trains around ${hm(T)}` + (next ? `; next departure ${next.sched_start} (${next.train_no})` : "");
+    }
+  }
+  $("tgrid").innerHTML = shown.map((t) => {
+    const st = trainState(t, T), sel = S.sel.has(t.train_id);
+    const stTxt = st.k === "run" ? `Running · ${t.has_forecast ? sgn(st.delay) + " min" : "no S1 delay"}`
+      : st.k === "pre" ? (st.mins <= 60 ? `Departs in ${st.mins} min` : `Departs ${hm(st.start)}`) : "Arrived";
+    const flag = t.custom ? "New" : t.changed_today ? "Changed today" : t.live_update ? "Live update" : "";
+    return `<button class="tbox${sel ? " sel" : ""}" type="button" data-id="${esc(t.train_id)}" aria-pressed="${sel}">
+      ${boxTop(t, flag, `<span class="st ${st.k === "run" ? "run" : ""}"><i></i>${stTxt}</span>`)}
+        <div class="pred">${t.has_forecast
+          ? `<span>Predicted arrival</span><b class="num">${hm(t.stops[t.stops.length - 1].dep_min + t.predicted_final)} <small class="pdel">${sgn(t.predicted_final)} min</small></b>`
+          : `<span>Awaiting departure</span><span class="await num">S1 delay not entered</span>`}</div>
+      </div></button>`;
+  }).join("") || (qActive() ? `<p class="empty">No train today matches your search.</p>`
+    : `<p class="empty">No trains run today. Switch one on in the timetable below, or add a new train.</p>`);
+  $("tgrid").querySelectorAll(".tbox").forEach((b) => (b.onclick = () => {
+    const id = b.dataset.id; S.touched = true;
+    if (S.sel.has(id)) { S.sel.delete(id); if (S.focus === id) S.focus = null; } else { S.sel.add(id); S.focus = id; }
+    renderGrid(); renderDetail();
+  }));
+}
+/* photo, number and route: shared by today's boxes and the weekday view */
+function boxTop(t, flag, status) {
+  const img = t.image ? `url('/static/img/trains/${esc(t.image)}'),` : "";
+  return `<div class="ph" style="background-image:${img}url('/static/img/${TYPE_IMG[t.type] || "express"}.jpg')">
+        <span class="badge">${esc(t.type)}</span>${flag ? `<span class="flag">${flag}</span>` : ""}
+        <span class="tick"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg></span>
+        ${status}
+      </div>
+      <div class="bd">
+        <div class="no num">${esc(t.train_no)}<small>${t.n_stops} stops</small></div>
+        <div class="leg">
+          <span class="dot"></span><b>${esc(t.origin)}</b><span class="tm">${t.sched_start}</span>
+          <span class="ln"></span><span></span><span></span>
+          <span class="dot end"></span><b>${esc(t.terminus)}</b><span class="tm">${t.sched_end}</span>
+        </div>`;
+}
+/* another weekday: the trains whose usual weekly schedule includes that day */
+function renderDayGrid(day) {
+  const all = S.live.trains.filter((t) => t.days.includes(day)), shown = all.filter(matchQ).sort(byTime);
+  $("tcount").textContent = `${shown.length}${shown.length !== all.length ? ` of ${all.length}` : ""} trains usually run on ${WDL1[day]}s`;
+  $("tnote").textContent = "— from the weekly timetable; reports and forecasts are for today only";
+  $("tgrid").innerHTML = shown.map((t) => {
+    const rec = t.record ? `${t.record[day][0]} of ${t.record[day][1]} ${WDL1[day]}s` : "added here";
+    return `<div class="tbox other">
+      ${boxTop(t, t.custom ? "New" : "", `<span class="st"><i></i>Runs ${WDL1[day]}s</span>`)}
+        <div class="pred"><span>${t.record ? "Ran on (recorded)" : "Usual schedule"}</span><span class="await num">${rec}</span></div>
+      </div></div>`;
+  }).join("") || `<p class="empty">No train ${S.q.no || S.q.time ? "matching your search " : ""}usually runs on ${WDL1[day]}s.</p>`;
+}
+
+function renderDetail() {
+  const ids = running().filter((t) => S.sel.has(t.train_id)).map((t) => t.train_id);
+  if (!ids.length) { $("dtabs").innerHTML = ""; $("dbody").innerHTML = `<div class="empty">Select one or more trains above.</div>`; return; }
+  if (!ids.includes(S.focus)) S.focus = ids[0];
+  $("dtabs").innerHTML = ids.map((id) => `<button class="tab${id === S.focus ? " on" : ""}" data-id="${esc(id)}">${esc(byId(id).train_no)}</button>`).join("");
+  $("dtabs").querySelectorAll(".tab").forEach((b) => (b.onclick = () => { S.focus = b.dataset.id; renderDetail(); }));
+
+  const t = byId(S.focus), st = t.stops, last = st[st.length - 1], [lo, hi] = S.live.delay_range;
+  let peak = st.filter((s) => s.forecast !== null).reduce((a, s) => (!a || s.forecast > a.forecast ? s : a), null);
+  if (peak && (peak.seq === last.seq || peak.forecast - last.forecast < 0.5)) peak = null;   // same as the final stop: shown already
+  const mains = st.filter((s) => s.main), reps = mains.filter((s) => s.reported !== null);
+  const nextMain = mains.find((s) => s.reported === null && s.seq > (t.last_reported_seq || 1)) || mains.find((s) => s.reported === null);
+  const inp = (id, v) => `<input class="in" id="${id}" type="number" min="${lo}" max="${hi}" step="1" value="${v ?? ""}" placeholder="—">`;
+  $("dbody").innerHTML = `
+    <div class="dhead"><span class="tno num">${esc(t.train_no)}</span><span class="chip type">${esc(t.type)}</span>
+      <span class="route">${esc(t.origin)} ${t.sched_start} → ${esc(t.terminus)} ${t.sched_end} · ${t.n_stops} stops${t.changed_today ? " · <b>changed today</b>" : ""}</span>
+      <span class="grow"></span>
+      <button class="btn" type="button" id="d-edit">Edit stops &amp; times</button>
+      <button class="btn" type="button" id="d-off">Not running today</button></div>
+    <div class="report">
+      <div class="rgrp"><h4>1 · Departure from Colombo Fort <span class="note">(minutes late; early departures down to ${lo})</span></h4>
+        <label>Colombo Fort (S1)${inp("d-s1", t.s1)}<small>scheduled ${st[0].dep}</small></label>
+        <button class="btn red" type="button" id="d-save">${t.s1 === null ? "Save &amp; forecast" : "Update"}</button>
+        ${t.s1 !== null ? `<button class="linkbtn danger" type="button" id="d-s1clear">Clear reports</button>` : ""}</div>
+      <div class="rgrp${t.s1 === null ? " off" : ""}"><h4>2 · Actual delay at a main station <span class="note">(optional; updates the stops after it)</span></h4>
+        ${mains.length ? `<label>Station<select class="in" id="d-ust" ${t.s1 === null ? "disabled" : ""}>${mains.map((s) =>
+          `<option value="${s.seq}" ${nextMain && nextMain.seq === s.seq ? "selected" : ""}>S${s.seq} ${esc(s.station)}${s.reported !== null ? ` (${sgn(s.reported)})` : ""}</option>`).join("")}</select>
+          <small>${t.s1 === null ? "enter the Colombo Fort delay first" : "the latest report is used"}</small></label>
+        <label>Delay (min)${inp("d-uval", null)}<small id="d-usched">&nbsp;</small></label>
+        <button class="btn" type="button" id="d-usave" ${t.s1 === null ? "disabled" : ""}>Report</button>`
+        : `<p class="note" style="margin:0">This train does not stop at a main station.</p>`}
+        ${reps.length ? `<div class="reps">${reps.map((s) => `<span class="rep">S${s.seq} ${esc(s.station)} <b class="num">${sgn(s.reported)}</b>
+          <button class="linkbtn danger" type="button" data-unrep="${s.seq}" aria-label="Remove report at ${esc(s.station)}">×</button></span>`).join("")}</div>` : ""}</div>
+      <span class="msg" id="d-msg"></span></div>
+    ${t.has_forecast ? `<div class="stats">
+      <div><b class="num">${sgn(t.last_reported)}</b><span>reported at ${esc(t.last_reported_at)}</span></div>
+      <div><b class="num" style="color:${STATUS_COL[status(t.predicted_final)]}">${sgn(t.predicted_final)} <small class="note">±${f1(t.band_final)}</small></b><span>predicted at ${esc(t.terminus)}</span></div>
+      <div><b class="num">${hm(last.dep_min + t.predicted_final)}</b><span>predicted arrival at ${esc(t.terminus)}</span></div>
+      ${peak ? `<div><b class="num">${sgn(peak.forecast)}</b><span>highest on the way, at ${esc(peak.station)}</span></div>` : ""}
+      <div><b class="num" style="font-size:14px">${t.live_update ? "live-update model" : "S1-only model"}</b><span>forecast from</span></div>
+    </div>` : `<p class="note">Awaiting departure. The forecast for every stop appears as soon as the Colombo Fort departure delay is entered.</p>`}
+    ${t.has_forecast ? `<div id="dchart"></div><div class="legend" style="margin-top:6px">
+      <span><i style="background:#fff"></i>reported</span><span><i style="background:var(--red)"></i>forecast</span>
+      <span><i style="background:rgba(226,35,63,.3)"></i>± measured error (test MAE at that station)</span>
+      <span><i style="background:#8e98b0"></i>carry-forward (latest report kept)</span></div>` : ""}
+    <div class="stoptbl"><table><tr><th>#</th><th>Station</th><th>Arr</th><th>Dep</th><th>Delay</th><th>±</th><th>Source</th><th>Expected dep</th></tr>
+      ${st.map((s) => { const d = s.reported ?? s.forecast;
+        return `<tr class="${s.source === "passed" ? "passed" : ""}${s.main ? " mainst" : ""}"><td>${s.seq}</td><td>${esc(s.station)}</td><td class="num">${s.arr}</td><td class="num">${s.dep}</td>
+        <td class="num">${d === null ? "—" : sgn(d)}</td>
+        <td class="num">${s.band ? "±" + f1(s.band) : ""}</td><td>${s.reported !== null ? srcTag("reported") : srcTag(s.source)}</td>
+        <td class="num">${d === null ? "" : hm(s.dep_min + d)}</td></tr>`; }).join("")}</table></div>`;
+  if ($("dchart")) $("dchart").innerHTML = lineChart(st);
+
+  const msg = (e) => { $("d-msg").className = "msg err"; $("d-msg").textContent = e.message; };
+  const num = (id) => ($(id).value === "" ? null : parseFloat($(id).value));
+  $("d-save").onclick = async () => {
+    const b = $("d-save"); b.disabled = true; b.textContent = "Forecasting…"; $("d-msg").className = "msg";
+    try { const r = await api("/api/live/s1", { date: S.date, train_id: t.train_id, s1_delay: num("d-s1") }); document.activeElement?.blur(); setLive(r); render(); }
+    catch (e) { msg(e); b.disabled = false; b.textContent = "Save & forecast"; }
+  };
+  $("d-s1").addEventListener("keydown", (e) => { if (e.key === "Enter") $("d-save").click(); });
+  if ($("d-s1clear")) $("d-s1clear").onclick = () => act(api("/api/live/s1", { date: S.date, train_id: t.train_id, s1_delay: null }));
+  if ($("d-usave")) {
+    const sched = () => { const s = st.find((x) => x.seq === +$("d-ust").value);
+      $("d-usched").textContent = s ? `scheduled ${s.dep}` : ""; if (s && s.reported !== null && $("d-uval").value === "") $("d-uval").value = s.reported; };
+    $("d-ust").onchange = () => { $("d-uval").value = ""; sched(); }; sched();
+    $("d-usave").onclick = async () => {
+      const b = $("d-usave"); b.disabled = true; $("d-msg").className = "msg";
+      try { const r = await api("/api/live/update", { date: S.date, train_id: t.train_id, stop: +$("d-ust").value, delay: num("d-uval") }); document.activeElement?.blur(); setLive(r); render(); }
+      catch (e) { msg(e); b.disabled = false; }
+    };
+    $("d-uval").addEventListener("keydown", (e) => { if (e.key === "Enter") $("d-usave").click(); });
+  }
+  $("dbody").querySelectorAll("[data-unrep]").forEach((b) => (b.onclick = () =>
+    act(api("/api/live/update", { date: S.date, train_id: t.train_id, stop: +b.dataset.unrep, delay: null }))));
+  $("d-edit").onclick = () => openEditor(t.train_id);
+  $("d-off").onclick = () => setRun(t.train_id, false);
+}
+
+/* forecast along the route: forecast line with its band, carry-forward (latest
+   report kept), reported points. Used by the Trains page and the history page. */
+function lineChart(st, o = {}) {
+  const W = 900, H = 300, L = 70, R = 14, T = 14, B = 80, n = st.length;
+  const cf = o.carry || carry(st), act = o.actual || [];
+  const vals = [S.cfg.crit, 0];
+  st.forEach((s, i) => { if (s.forecast !== null) vals.push(s.forecast + (s.band || 0), s.forecast - (s.band || 0));
+    if (s.reported !== null) vals.push(s.reported); if (cf[i] !== null) vals.push(cf[i]); if (act[i] != null) vals.push(act[i]); });
+  const yMax = Math.max(5, Math.ceil(Math.max(...vals) / 5) * 5), yMin = Math.min(0, Math.floor(Math.min(...vals) / 5) * 5);
+  const px = (i) => L + (i / Math.max(1, n - 1)) * (W - L - R), py = (v) => T + (1 - (Math.max(yMin, v) - yMin) / (yMax - yMin)) * (H - T - B);
+  const fc = st.map((s, i) => [s, i]).filter(([s]) => s.forecast !== null && s.reported === null && s.source !== "passed");
+  const rep = st.map((s, i) => [s, i]).filter(([s]) => s.reported !== null);
+  let g = "";
+  const stepY = (yMax - yMin) <= 20 ? 5 : (yMax - yMin) <= 60 ? 10 : 20;
+  for (let v = yMin; v <= yMax + 1e-9; v += stepY) { const y = py(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="rgba(255,255,255,${v === 0 ? .2 : .07})"/><text x="${L - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#8e98b0">${v.toFixed(0)}</text>`; }
+  const cy = py(S.cfg.crit);
+  g += `<line x1="${L}" x2="${W - R}" y1="${cy}" y2="${cy}" stroke="var(--crit)" stroke-dasharray="4 4" opacity=".5"/><text x="${W - R}" y="${cy - 5}" text-anchor="end" font-size="10" fill="var(--crit)">critical ${S.cfg.crit} min</text>`;
+  const area = fc.length ? fc.map(([s, i]) => `${px(i)},${py(s.forecast + (s.band || 0))}`).concat(
+    [...fc].reverse().map(([s, i]) => `${px(i)},${py(s.forecast - (s.band || 0))}`)).join(" ") : "";
+  const path = (pts) => pts.map(([x, y], k) => `${k ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
+  // the forecast line starts at the last report before the first forecast stop
+  const anchor = fc.length ? rep.filter(([, i]) => i < fc[0][1]).pop() : null;
+  const fpts = (anchor ? [[px(anchor[1]), py(anchor[0].reported)]] : []).concat(fc.map(([s, i]) => [px(i), py(s.forecast)]));
+  const cpts = cf.map((v, i) => v === null ? null : [px(i), py(v)]).filter(Boolean);
+  const apts = act.map((v, i) => v == null ? null : [px(i), py(v)]).filter(Boolean);
+  const every = Math.max(1, Math.ceil(n / 18));
+  const xl = st.map((s, i) => (i % every && i !== n - 1 && !s.main) ? "" :
+    `<text x="${px(i)}" y="${H - B + 14}" font-size="10" fill="${s.main ? "#fff" : "#8e98b0"}" text-anchor="end" transform="rotate(-40 ${px(i)} ${H - B + 14})">${esc(s.station)}</text>`).join("");
+  const mains = st.map((s, i) => s.main ? `<line x1="${px(i)}" x2="${px(i)}" y1="${T}" y2="${H - B}" stroke="rgba(255,255,255,.08)"/>` : "").join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Delay forecast along the route">
+    ${g}${mains}${area ? `<polygon points="${area}" fill="rgba(226,35,63,.18)"/>` : ""}
+    <path d="${path(cpts)}" fill="none" stroke="#8e98b0" stroke-width="1.8" stroke-dasharray="6 5"/>
+    ${apts.length ? `<path d="${path(apts)}" fill="none" stroke="#3ccf8e" stroke-width="2"/>${apts.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="2.4" fill="#3ccf8e"/>`).join("")}` : ""}
+    <path d="${path(fpts)}" fill="none" stroke="var(--red)" stroke-width="2.6"/>
+    ${fc.map(([s, i]) => `<circle cx="${px(i)}" cy="${py(s.forecast)}" r="3" fill="var(--red)"><title>${esc(s.station)}: ${esc(s.source)} ${f1(s.forecast)} ± ${f1(s.band)} min</title></circle>`).join("")}
+    ${rep.map(([s, i]) => `<circle cx="${px(i)}" cy="${py(s.reported)}" r="6" fill="#fff" stroke="var(--red)" stroke-width="2.5"><title>${esc(s.station)}: reported ${f1(s.reported)} min</title></circle>`).join("")}
+    ${xl}<text x="${L}" y="${T - 2}" font-size="10" fill="#8e98b0">min late</text></svg>`;
+}
+
+/* ----------------------------------------------- timetable & run days */
+const WDL = ["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"];
+const dayTip = (t, i) => t.record ? `${WDL[i]}: ran on ${t.record[i][0]} of ${t.record[i][1]} recorded ${WDL[i]}` : WDL[i];
+function renderTT() {
+  const day = qDay(), wd = S.live.weekday, every = S.live.trains;
+  const all = every.filter((t) => matchQ(t) && (day === null || t.days.includes(day))).sort((a, b) => a.start_min - b.start_min);
+  $("ttbl").innerHTML = `<tr><th>Train</th><th>Type</th><th>Route</th><th>Stops</th><th>Runs every</th><th>Today (${WD[wd]})</th><th></th></tr>`
+    + all.map((t) => `<tr data-id="${esc(t.train_id)}">
+      <td class="tno num">${esc(t.train_no)}${t.custom ? ' <span class="chip type">new</span>' : ""}</td>
+      <td><span class="chip type">${esc(t.type)}</span></td>
+      <td class="route">${esc(t.origin)} ${t.sched_start} → ${esc(t.terminus)} ${t.sched_end}${t.changed_today ? "<br><small>changed for today</small>" : ""}</td>
+      <td class="num">${t.n_stops}</td>
+      <td><span class="days">${WD.map((d, i) => `<button type="button" class="${t.days.includes(i) ? "on" : ""}" data-day="${i}" title="${dayTip(t, i)}" aria-pressed="${t.days.includes(i)}">${d[0]}</button>`).join("")}</span></td>
+      <td><button type="button" class="switch${t.runs ? " on" : ""}" data-run="${t.runs ? 0 : 1}" aria-pressed="${t.runs}"><i></i>${t.runs ? "Runs" : "Not running"}</button></td>
+      <td style="white-space:nowrap"><button class="linkbtn" type="button" data-edit>Edit stops &amp; times</button>
+        ${t.custom ? ` · <button class="linkbtn danger" type="button" data-del>Delete</button>`
+          : (t.edited || t.changed_today) ? ` · <button class="linkbtn danger" type="button" data-reset>Restore</button>` : ""}</td></tr>`).join("")
+    + (all.length ? "" : `<tr><td colspan="7" class="note">No train matches your search.</td></tr>`);
+  $("ttbl").querySelectorAll("tr[data-id]").forEach((row) => {
+    const id = row.dataset.id, t = byId(id);
+    row.querySelectorAll("[data-day]").forEach((b) => (b.onclick = async () => {
+      const d = +b.dataset.day, days = t.days.includes(d) ? t.days.filter((x) => x !== d) : [...t.days, d];
+      try { setLive(await api(`/api/timetable/${encodeURIComponent(id)}`, { date: S.date, scope: "permanent", days }, "PUT")); render(); }
+      catch (e) { $("banner").textContent = e.message; }
+    }));
+    row.querySelector("[data-run]").onclick = (e) => setRun(id, e.currentTarget.dataset.run === "1");
+    row.querySelector("[data-edit]").onclick = () => openEditor(id);
+    const del = row.querySelector("[data-del]");
+    if (del) del.onclick = () => {
+      if (del.dataset.armed) return act(api(`/api/timetable/${encodeURIComponent(id)}?date=${S.date}`, undefined, "DELETE"));
+      del.dataset.armed = 1; del.textContent = "Click again to delete";
+    };
+    const rs = row.querySelector("[data-reset]");
+    if (rs) rs.onclick = () => act(api(`/api/timetable/${encodeURIComponent(id)}/reset`, { date: S.date }));
+  });
+  const changed = S.live.trains.filter((t) => !t.custom && (t.edited || t.changed_today || t.runs !== t.days.includes(S.live.weekday))).length;
+  $("tt-reset").disabled = !changed;
+  $("tt-state").textContent = (changed ? `${changed} recorded train${changed > 1 ? "s differ" : " differs"} from the recorded schedule.`
+    : "All recorded trains follow the recorded schedule.") + (all.length < every.length ? ` Showing ${all.length} of ${every.length} trains (search above).` : "");
+}
+$("tt-reset").onclick = () => {
+  const b = $("tt-reset");
+  if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = "Click again to restore"; return; }
+  delete b.dataset.armed; b.textContent = "Restore recorded schedule";
+  act(api("/api/timetable/reset-all", { date: S.date }));
+};
+async function act(p) {
+  try { setLive(await p); $("banner").textContent = ""; render(); } catch (e) { $("banner").textContent = e.message; }
+}
+function setRun(id, run) {
+  if (!run) { S.sel.delete(id); if (S.focus === id) S.focus = null; } else { S.sel.add(id); S.touched = true; }
+  return act(api("/api/live/run", { date: S.date, train_id: id, run }));
+}
+
+/* editor: stops & times for one train */
+function openEditor(id) {
+  const t = byId(id), have = Object.fromEntries(t.stops.map((s) => [s.seq, s]));
+  S.editing = id;
+  $("ed-title").textContent = `Train ${t.train_no} — stops & times`;
+  $("ed-today").textContent = `Today only (${dateTxt(S.date)})`;
+  document.querySelector('input[name="ed-scope"][value="day"]').checked = true;
+  $("ed-msg").className = "msg"; $("ed-reset").style.display = t.custom ? "none" : "";
+  $("ed-tbl").innerHTML = `<tr><th>Stops</th><th>Station</th><th>Arrival</th><th>Departure</th></tr>` + S.route.map((r) => {
+    const s = have[r.seq];
+    return `<tr data-seq="${r.seq}" class="${s ? "" : "off"}"><td><input type="checkbox" ${s ? "checked" : ""} aria-label="Stops at ${esc(r.station)}"></td>
+      <td>${esc(r.station)}</td><td><input class="in num" type="time" value="${s ? s.arr : ""}" ${s ? "" : "disabled"}></td>
+      <td><input class="in num" type="time" value="${s ? s.dep : ""}" ${s ? "" : "disabled"}></td></tr>`;
+  }).join("");
+  $("ed-tbl").querySelectorAll("tr[data-seq]").forEach((row) => {
+    const cb = row.querySelector("input[type=checkbox]");
+    cb.onchange = () => {
+      const [a, d] = row.querySelectorAll("input[type=time]");
+      a.disabled = d.disabled = !cb.checked; row.classList.toggle("off", !cb.checked);
+      if (cb.checked && !a.value) { const m = guessTime(+row.dataset.seq); if (m !== null) { a.value = hm(m); d.value = hm(m + 1); } }
+    };
+  });
+  $("editor").showModal();
+}
+/* a newly ticked station: interpolate between its neighbouring stops by typical running time */
+function guessTime(seq) {
+  const rows = [...$("ed-tbl").querySelectorAll("tr[data-seq]")].filter((r) => r.querySelector("input[type=checkbox]").checked && +r.dataset.seq !== seq);
+  const rm = Object.fromEntries(S.route.map((r) => [r.seq, r.minutes]));
+  const pt = (r) => ({ seq: +r.dataset.seq, t: toMin(r.querySelectorAll("input[type=time]")[1].value || r.querySelectorAll("input[type=time]")[0].value) });
+  const before = rows.filter((r) => +r.dataset.seq < seq).map(pt).pop(), after = rows.filter((r) => +r.dataset.seq > seq).map(pt)[0];
+  if (before && after) return Math.round(before.t + ((rm[seq] - rm[before.seq]) / Math.max(1, rm[after.seq] - rm[before.seq])) * (after.t - before.t));
+  if (before) return Math.round(before.t + (rm[seq] - rm[before.seq]));
+  if (after) return Math.round(after.t - (rm[after.seq] - rm[seq]));
+  return null;
+}
+const closeEditor = () => { $("editor").close(); S.editing = null; render(); };
+$("ed-x").onclick = $("ed-cancel").onclick = closeEditor;
+$("editor").addEventListener("cancel", () => { S.editing = null; setTimeout(render, 0); });
+$("ed-save").onclick = async () => {
+  const stops = [...$("ed-tbl").querySelectorAll("tr[data-seq]")].filter((r) => r.querySelector("input[type=checkbox]").checked)
+    .map((r) => { const [a, d] = r.querySelectorAll("input[type=time]"); return { seq: +r.dataset.seq, arr: a.value || d.value, dep: d.value || a.value }; });
+  const scope = document.querySelector('input[name="ed-scope"]:checked').value, b = $("ed-save");
+  b.disabled = true; b.textContent = "Saving…";
+  try {
+    setLive(await api(`/api/timetable/${encodeURIComponent(S.editing)}`, { date: S.date, scope, stops }, "PUT"));
+    closeEditor();
+  } catch (e) { $("ed-msg").className = "msg err"; $("ed-msg").textContent = e.message; }
+  finally { b.disabled = false; b.textContent = "Save"; }
+};
+$("ed-reset").onclick = async () => {
+  try { setLive(await api(`/api/timetable/${encodeURIComponent(S.editing)}/reset`, { date: S.date })); closeEditor(); }
+  catch (e) { $("ed-msg").className = "msg err"; $("ed-msg").textContent = e.message; }
+};
+
+/* --------------------------------------------------------- add a train */
+function initAddForm() {
+  $("n-stations").innerHTML = S.route.map((r) => `<label><input type="checkbox" value="${r.seq}" ${MAIN.includes(r.seq) ? "checked" : ""}>${esc(r.station)}<small>${r.seq}</small></label>`).join("");
+  $("n-days").innerHTML = WD.map((d, i) => `<button type="button" data-day="${i}" title="${d}">${d[0]}</button>`).join("");
+  $("n-days").querySelectorAll("button").forEach((b) => (b.onclick = () => b.classList.toggle("on")));
+  const pick = (f) => () => { $("n-stations").querySelectorAll("input").forEach((i) => (i.checked = f(+i.value))); draft(); };
+  $("n-all").onclick = pick(() => true); $("n-main").onclick = pick((s) => MAIN.includes(s)); $("n-none").onclick = pick(() => false);
+  $("n-runs").onchange = () => ($("n-dayswrap").style.display = $("n-runs").value === "pick" ? "" : "none");
+  ["n-type", "n-dep"].forEach((id) => $(id).addEventListener("change", draft));
+  $("n-stations").addEventListener("change", draft);
+  $("n-add").onclick = addTrain;
+  draft();
+}
+let draftTimer;
+function draft() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(async () => {
+    const seqs = [...$("n-stations").querySelectorAll("input:checked")].map((i) => +i.value);
+    $("n-count").textContent = `(${seqs.length})`;
+    S.draft = null;
+    if (seqs.length < 4) { $("n-preview").innerHTML = `<span>Choose at least 4 stations.</span>`; return; }
+    try {
+      S.draft = await api("/api/timetable/draft", { type: $("n-type").value, dep: $("n-dep").value || "17:30", seqs });
+      $("n-preview").innerHTML = S.draft.map((s, i) => `<span>${esc(s.station)} <b>${i ? s.arr : s.dep}</b></span>`).join("");
+    } catch (e) { $("n-preview").innerHTML = `<span>${esc(e.message)}</span>`; }
+  }, 150);
+}
+async function addTrain() {
+  const m = $("n-msg"), runs = $("n-runs").value;
+  m.className = "msg";
+  if (!S.draft) { m.className = "msg err"; m.textContent = "Choose at least 4 stopping stations."; return; }
+  const days = runs === "daily" ? [0, 1, 2, 3, 4, 5, 6] : runs === "pick"
+    ? [...$("n-days").querySelectorAll("button.on")].map((b) => +b.dataset.day) : [];
+  const no = $("n-no").value.trim().toUpperCase(), b = $("n-add");
+  b.disabled = true; b.textContent = "Adding…";
+  try {
+    setLive(await api("/api/timetable", { date: S.date, train_no: no, type: $("n-type").value, days,
+      today_only: runs === "today", stops: S.draft.map(({ seq, arr, dep }) => ({ seq, arr, dep })) }));
+    const t = S.live.trains.find((x) => x.train_no === no);
+    m.className = "msg ok";
+    m.textContent = t && t.runs ? `Train ${no} added and running today: enter its Colombo Fort delay below.` : `Train ${no} added to the timetable (not running today).`;
+    if (t && t.runs) { S.sel.add(t.train_id); S.focus = t.train_id; S.touched = true; }
+    $("n-no").value = ""; render();
+  } catch (e) { m.className = "msg err"; m.textContent = e.message; }
+  finally { b.disabled = false; b.textContent = "Add train"; }
+}
+
+/* ================================================================ MAP */
+/* real track and station positions from OpenStreetMap (frontend/data/line.json);
+   a train is placed by its timetable plus forecast delay, interpolated along the track */
+let LM = null;
+function initMap() {
+  if (LM || !window.L || !S.line) return;
+  const m = L.map("map", { scrollWheelZoom: false, zoomSnap: 0.25 });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors' }).addTo(m);
+  const segs = S.line.segments, all = segs.flat();
+  L.polyline(all, { color: "#fff", weight: 8, opacity: 0.16, interactive: false }).addTo(m);
+  L.polyline(all, { color: "#e2233f", weight: 3.5, interactive: false }).addTo(m);
+  S.line.stations.forEach((st, i) => {
+    const seq = i + 1, major = MAIN.includes(seq);
+    L.circleMarker([st.lat, st.lon], { radius: major ? 6 : 3.5, color: "#fff", weight: 2, fillColor: major ? "#fff" : "#0d1733", fillOpacity: 1 })
+      .bindTooltip(`${esc(st.station)}<small>${f1(st.km)} km</small>`, { permanent: major, direction: seq === 2 ? "bottom" : "top",
+        offset: seq === 2 ? [0, 8] : [0, -8], className: "stn" + (major ? " major" : "") }).addTo(m);
+  });
+  // cumulative km inside each station-to-station segment, for interpolation
+  const km = (a, b) => Math.hypot((a[0] - b[0]) * 111.2, (a[1] - b[1]) * 111.2 * Math.cos((a[0] * Math.PI) / 180));
+  LM = { m, layer: L.layerGroup().addTo(m), cum: segs.map((sg) => sg.reduce((c, p, k) => (c.push(k ? c[k - 1] + km(sg[k - 1], p) : 0), c), [])) };
+  m.fitBounds(L.latLngBounds(all), { padding: [24, 24] });
+}
+/* route minutes (typical running time from Colombo Fort) -> [lat, lon] on the track */
+function pointAt(mins) {
+  const r = S.route, segs = S.line.segments;
+  let k = 0; while (k < r.length - 2 && mins > r[k + 1].minutes) k++;
+  const span = r[k + 1].minutes - r[k].minutes, f = span > 0 ? Math.min(1, Math.max(0, (mins - r[k].minutes) / span)) : 0;
+  const sg = segs[k], cum = LM.cum[k], want = f * cum[cum.length - 1];
+  let j = 1; while (j < sg.length - 1 && cum[j] < want) j++;
+  const g = cum[j] - cum[j - 1] > 0 ? (want - cum[j - 1]) / (cum[j] - cum[j - 1]) : 0;
+  return [sg[j - 1][0] + g * (sg[j][0] - sg[j - 1][0]), sg[j - 1][1] + g * (sg[j][1] - sg[j - 1][1])];
+}
+
+function renderMap() {
+  const T = nowMin(), route = S.route, tr = running();
+  $("maptime").textContent = hm(T);
+  const rmin = Object.fromEntries(route.map((r) => [r.seq, r.minutes]));
+  const pos = (t) => {
+    const st = t.stops;
+    for (let i = 0; i < st.length; i++) {
+      const d = delayAt(t, i), a = st[i].arr_min + d, dp = st[i].dep_min + d;
+      if (i > 0 && T < a) {
+        const pd = st[i - 1].dep_min + delayAt(t, i - 1);
+        const fr = Math.min(1, Math.max(0, (T - pd) / Math.max(1, a - pd)));
+        return rmin[st[i - 1].seq] + fr * (rmin[st[i].seq] - rmin[st[i - 1].seq]);
+      }
+      if (T <= dp) return rmin[st[i].seq];
+    }
+    return rmin[st[st.length - 1].seq];
+  };
+
+  const on = [], pre = [], done = [];
+  tr.forEach((t) => { const s = trainState(t, T); (s.k === "run" ? on : s.k === "pre" ? pre : done).push({ t, s }); });
+
+  initMap();
+  if (LM) {
+    LM.m.invalidateSize();
+    LM.layer.clearLayers();
+    on.forEach(({ t, s }) => {
+      const lbl = `${esc(t.train_no)}<small>${t.has_forecast ? sgn(s.delay) + " min" : "no S1 delay"}</small>`;
+      L.marker(pointAt(pos(t)), { icon: L.divIcon({ className: "tmk", html: `<i></i><span>${lbl}</span>`, iconSize: [18, 18], iconAnchor: [9, 9] }),
+        title: `${t.train_no} ${t.type}`, riseOnHover: true }).on("click", () => openTrain(t.train_id)).addTo(LM.layer);
+    });
+  } else $("map").innerHTML = `<p class="empty">The map could not be loaded.</p>`;
+  $("mapempty").textContent = on.length ? "" : `No trains on the line at ${hm(T)}.`;
+
+  const row = (t, right) => `<div class="mrow${S.sel.has(t.train_id) ? " sel" : ""}"><span><b>${esc(t.train_no)}</b> <span class="note">${esc(t.type)}</span></span><span class="num">${right}</span></div>`;
+  $("mlist").innerHTML = `<h4>On the line (${on.length})</h4>${on.map(({ t, s }) => row(t, t.has_forecast ? `${sgn(s.delay)} min` : "no S1 delay")).join("") || `<p class="note">None</p>`}
+    <h4>Waiting to depart (${pre.length})</h4>${pre.sort((a, b) => a.s.mins - b.s.mins).map(({ t, s }) => row(t, `${hm(s.start)} · in ${s.mins} min`)).join("") || `<p class="note">None</p>`}
+    <h4>Arrived (${done.length})</h4>${done.map(({ t, s }) => row(t, `${hm(s.end)}${t.has_forecast ? " · " + sgn(t.predicted_final) : ""}`)).join("") || `<p class="note">None</p>`}`;
+}
+
+/* =========================================================== INSIGHTS */
+/* one set of numbers for the page, the CSV and the PDF report */
+function insightData() {
+  const tr = running(), fc = tr.filter((t) => t.has_forecast), H = S.hist, on = (d) => d <= S.cfg.ontime;
+  const preds = fc.map((t) => t.predicted_final);
+  const dates = [...new Set(H.runs.map((r) => r.date))].sort();
+  const daily = dates.slice(-30).map((d) => { const rs = H.runs.filter((r) => r.date === d);
+    return { d, p: pct(rs.filter((r) => on(r.final)).length, rs.length), avg: mean(rs.map((r) => r.final)), n: rs.length }; });
+  const avgPunct = mean(daily.map((x) => x.p));
+  const todayP = fc.length ? pct(preds.filter(on).length, fc.length) : null;
+  const worst = fc.reduce((a, t) => (!a || t.predicted_final > a.predicted_final ? t : a), null);
+  const n = { ok: 0, warn: 0, crit: 0, none: tr.length - fc.length };
+  fc.forEach((t) => n[status(t.predicted_final)]++);
+  const bytype = ["slow", "semi-express", "express"].map((ty) => ({ ty,
+    today: mean(fc.filter((t) => t.type === ty).map((t) => t.predicted_final)),
+    nToday: fc.filter((t) => t.type === ty).length,
+    hist: mean(H.runs.filter((r) => r.type === ty).map((r) => r.final)) })).filter((r) => r.hist !== null);
+  const opr = (S.opr && S.opr.until === S.date) ? S.opr : { runs: [], days: [] }, R = H.runs.concat(opr.runs);
+  const relNote = `Each service across the ${dates.length} recorded days (${dateTxt(dates[0], RD)} - ${dateTxt(dates[dates.length - 1], RD)}, actual delays)`
+    + (opr.days.length ? ` and ${opr.days.length} day${opr.days.length > 1 ? "s" : ""} run on this dashboard up to ${dateTxt(S.date, RD)} (forecast delay at the final stop)`
+      : `; no delays reported on this dashboard between then and ${dateTxt(S.date, RD)}`) + ". Least punctual first.";
+  const rel = [...new Set(R.map((r) => r.train_id))].map((id) => { const rs = R.filter((r) => r.train_id === id), fin = rs.map((r) => r.final);
+    return { no: [...new Set(rs.map((r) => r.train_no))].join(" / "), type: rs[0].type, n: rs.length,
+      ot: pct(fin.filter(on).length, rs.length), crit: pct(fin.filter((d) => d >= S.cfg.crit).length, rs.length),
+      avg: mean(fin), p90: quant(fin, 0.9), worst: Math.max(...fin) }; }).sort((a, b) => a.ot - b.ot);
+  const trains = [...tr].sort((a, b) => a.start_min - b.start_min).map((t) => {
+    const last = t.stops[t.stops.length - 1];
+    const ups = t.stops.filter((x) => x.main && x.reported !== null);
+    return { t, s1: t.s1, upd: ups.length ? ups[ups.length - 1] : null,
+      arrival: t.has_forecast ? last.dep_min + t.predicted_final : null, status: STATUS_TXT[status(t.has_forecast ? t.predicted_final : null)] }; });
+  return { tr, fc, preds, daily, avgPunct, todayP, worst, n, bytype, rel, relNote, trains, hot: H.hotspots, band: H.band, mains: H.main_stops,
+    delayMin: fc.length ? Math.round(preds.reduce((a, b) => a + Math.max(0, b), 0)) : null,
+    avg: mean(preds), margin: fc.length ? mean(fc.map((t) => t.band_final ?? 0)) : null };
+}
+
+const RD = { day: "numeric", month: "short", year: "numeric" };
+/* forecast outcomes of days run on this dashboard (after the recorded data, up to today) */
+async function loadOperated() {
+  const key = S.date + "|" + S.liveKey;
+  if (key === S.oprKey) return false;
+  S.oprKey = key;
+  try { S.opr = await api(`/api/history/operated?until=${S.date}`); return true; } catch { return false; }
+}
+function renderInsights() {
+  if (S.oprKey !== S.date + "|" + S.liveKey) loadOperated().then((ch) => ch && S.page === "insights" && renderInsights());
+  const D = insightData(), { fc, daily, avgPunct, todayP, worst } = D, H = S.hist;
+  const none = "awaiting departures";
+  $("ikpis").innerHTML = [
+    ["Punctuality today (forecast)", todayP === null ? "—" : `${todayP}%`, `${fc.length ? `${fc.length} trains · ` : ""}recorded average ${Math.round(avgPunct)}%`,
+      todayP === null ? "var(--navy2)" : todayP >= avgPunct ? "var(--ok)" : "var(--warn)"],
+    ["Delay-minutes at final stops", D.delayMin ?? "—", fc.length ? `total across ${fc.length} trains` : none, "var(--red)"],
+    ["Most delayed train", worst ? esc(worst.train_no) : "—", worst ? `${sgn(worst.predicted_final)} min at ${esc(worst.terminus)}` : none, "var(--crit)"],
+    ["Forecast margin at final stop", D.margin === null ? "—" : `±${f1(D.margin)}`, "average test error at the final stops, minutes", "var(--navy2)"],
+  ].map(kpi).join("");
+
+  { const W = 520, Hh = 320, L = 50, R = 62, T = 22, B = 40, n = daily.length;
+    const px = (i) => L + (i / Math.max(1, n - 1)) * (W - L - R), py = (v) => T + (1 - v / 100) * (Hh - T - B);
+    const dd = (d) => new Date(d + "T00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+    let s = ""; [0, 25, 50, 75, 100].forEach((v) => (s += `<line x1="${L}" x2="${W - R}" y1="${py(v)}" y2="${py(v)}" stroke="rgba(255,255,255,.12)"/><text x="${L - 8}" y="${py(v) + 5}" font-size="14" text-anchor="end" fill="#c5cbd8">${v}%</text>`));
+    const pts = daily.map((x, i) => `${px(i)},${py(x.p)}`);
+    if (n) s += `<path d="M${px(0)},${py(0)} L${pts.join(" L")} L${px(n - 1)},${py(0)}Z" fill="rgba(226,35,63,.16)"/>`;
+    s += `<line x1="${L}" x2="${W - R}" y1="${py(avgPunct)}" y2="${py(avgPunct)}" stroke="#fff" stroke-width="1.5" stroke-dasharray="6 5" opacity=".75"/>`
+      + `<text x="${W - R + 6}" y="${py(avgPunct) + 5}" font-size="13" font-weight="700" fill="#fff">avg ${Math.round(avgPunct)}%</text>`;
+    if (n) s += `<path d="M${pts.join(" L")}" fill="none" stroke="var(--red)" stroke-width="3" stroke-linejoin="round"/>`;
+    s += daily.map((x, i) => `<circle cx="${px(i)}" cy="${py(x.p)}" r="4" fill="var(--red)"/>`).join("");
+    const step = Math.max(1, Math.ceil(n / 5));
+    daily.forEach((x, i) => (i % step === 0 || i === n - 1) && (n - 1 - i >= step / 2 || i === n - 1)
+      && (s += `<text x="${px(i)}" y="${Hh - 12}" font-size="13" text-anchor="middle" fill="#c5cbd8">${dd(x.d)}</text>`));
+    const cw = (W - L - R) / Math.max(1, n - 1);
+    s += daily.map((x, i) => `<rect data-i="${i}" x="${px(i) - cw / 2}" y="${T}" width="${cw}" height="${Hh - T - B}" fill="transparent"/>`).join("");
+    s += `<line class="guide" y1="${T}" y2="${Hh - B}" stroke="#fff" opacity="0" stroke-width="1"/>`;
+    const el = $("trend"); el.className = "viz";
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${Hh}">${s}</svg><div class="legend"><span><i style="background:var(--red)"></i>daily on-time %</span><span><i style="background:#fff;opacity:.75"></i>average ${Math.round(avgPunct)}%</span></div>`;
+    const svg = el.querySelector("svg"), g = svg.querySelector(".guide");
+    svg.onmousemove = (e) => { const r = e.target.closest("[data-i]"); if (!r) { g.setAttribute("opacity", 0); return vtip(el, "", e); }
+      const x = daily[+r.dataset.i]; g.setAttribute("x1", px(+r.dataset.i)); g.setAttribute("x2", px(+r.dataset.i)); g.setAttribute("opacity", .35);
+      vtip(el, `<b>${dd(x.d)}</b><div class="r"><span>On time</span>${x.p}%</div><div class="r"><span>Avg final delay</span>${f1(x.avg)} min</div>`, e); };
+    svg.onmouseleave = (e) => { g.setAttribute("opacity", 0); vtip(el, "", e); }; }
+
+  const hmax = Math.max(...H.hotspots.map((h) => h.gain), 1);
+  $("hot").innerHTML = H.hotspots.map((h) => `<div style="margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px"><span>${esc(h.segment)}</span><b class="num">+${f1(h.gain)} min</b></div>
+      <div class="bar"><i style="width:${(100 * Math.max(0, h.gain)) / hmax}%;background:linear-gradient(90deg,var(--red3),var(--red))"></i></div></div>`).join("")
+    || `<p class="note">Not enough data.</p>`;
+
+  const rows = D.bytype;
+  const tmax = Math.max(1, ...rows.flatMap((r) => [r.today ?? 0, r.hist ?? 0]));
+  $("bytype").innerHTML = rows.map((r) => `<div style="margin-bottom:14px"><div style="font-weight:700;text-transform:capitalize;margin-bottom:6px">${r.ty}</div>
+      <div style="display:grid;grid-template-columns:70px 1fr 60px;gap:8px;align-items:center;font-size:12px">
+        <span class="note">Today</span><div class="bar"><i style="width:${(100 * (r.today ?? 0)) / tmax}%;background:var(--red)"></i></div><b class="num">${r.today === null ? "—" : sgn(r.today)}</b>
+        <span class="note">Recorded</span><div class="bar"><i style="width:${(100 * r.hist) / tmax}%;background:#fff"></i></div><b class="num">${sgn(r.hist)}</b>
+      </div></div>`).join("");
+
+  { const b = H.band, W = 520, Hh = 320, L = 50, R = 16, T = 30, B = 56, n = b.length;
+    const ym = Math.ceil(Math.max(...b.map((x) => Math.max(x.s1 ?? 0, x.live ?? 0))) / 2) * 2;
+    const px = (i) => L + (i / Math.max(1, n - 1)) * (W - L - R), py = (v) => T + (1 - v / ym) * (Hh - T - B);
+    let s = ""; for (let v = 0; v <= ym; v += ym / 4) s += `<line x1="${L}" x2="${W - R}" y1="${py(v)}" y2="${py(v)}" stroke="rgba(255,255,255,.12)"/><text x="${L - 8}" y="${py(v) + 5}" font-size="14" text-anchor="end" fill="#c5cbd8">±${+v.toFixed(1)}</text>`;
+    b.forEach((x, i) => H.main_stops.includes(x.seq) && (s += `<line x1="${px(i)}" x2="${px(i)}" y1="${T}" y2="${Hh - B}" stroke="rgba(255,255,255,.18)" stroke-dasharray="3 4"/>`
+      + `<text x="${px(i)}" y="${Hh - B + 20}" font-size="12" text-anchor="middle" fill="#fff">S${x.seq}</text>`));
+    const line = (key) => b.map((x, i) => [x[key], i]).filter(([v]) => v !== null);
+    const s1 = line("s1"), lv = line("live");
+    s += `<path d="M${px(s1[0][1])},${py(0)} ${s1.map(([v, i]) => `L${px(i)},${py(v)}`).join("")} L${px(s1[s1.length - 1][1])},${py(0)}Z" fill="rgba(226,35,63,.18)"/>`;
+    s += `<path d="${s1.map(([v, i], k) => `${k ? "L" : "M"}${px(i)},${py(v)}`).join("")}" fill="none" stroke="var(--red)" stroke-width="3" stroke-linejoin="round"/>`;
+    s += `<path d="${lv.map(([v, i], k) => `${k ? "L" : "M"}${px(i)},${py(v)}`).join("")}" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"/>`;
+    s += `<text x="${(L + W - R) / 2}" y="${Hh - 8}" font-size="13" text-anchor="middle" fill="#c5cbd8">station along the line (main stations marked)</text>`;
+    const cw = (W - L - R) / Math.max(1, n - 1);
+    s += b.map((x, i) => `<rect data-i="${i}" x="${px(i) - cw / 2}" y="${T}" width="${cw}" height="${Hh - T - B}" fill="transparent"/>`).join("");
+    s += `<line class="guide" y1="${T}" y2="${Hh - B}" stroke="#fff" opacity="0" stroke-width="1"/>`;
+    const el = $("conf"); el.className = "viz";
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${Hh}">${s}</svg><div class="legend"><span><i style="background:var(--red)"></i>from the Colombo Fort delay only</span><span><i style="background:#fff"></i>after a main-station report</span></div>`;
+    const svg = el.querySelector("svg"), g = svg.querySelector(".guide");
+    svg.onmousemove = (e) => { const r = e.target.closest("[data-i]"); if (!r) { g.setAttribute("opacity", 0); return vtip(el, "", e); }
+      const i = +r.dataset.i, x = b[i]; g.setAttribute("x1", px(i)); g.setAttribute("x2", px(i)); g.setAttribute("opacity", .35);
+      vtip(el, `<b>S${x.seq} ${esc(x.station)}</b><div class="r"><span>S1 model</span>±${f1(x.s1)} min</div><div class="r"><span>After a report</span>${x.live === null ? "—" : `±${f1(x.live)} min`}</div>`, e); };
+    svg.onmouseleave = (e) => { g.setAttribute("opacity", 0); vtip(el, "", e); }; }
+
+  const rel = D.rel;
+  $("reltbl").innerHTML = `<tr><th>Service</th><th>Type</th><th>Runs</th><th>On time</th><th>Critical</th><th>Avg final delay</th><th>90% of runs within</th><th>Worst</th></tr>`
+    + rel.map((r) => `<tr><td class="tno num">${esc(r.no)}</td><td><span class="chip type">${esc(r.type)}</span></td><td class="num">${r.n}</td>
+      <td><div style="display:flex;align-items:center;gap:8px"><div class="bar" style="min-width:80px;flex:1"><i style="width:${r.ot}%;background:${r.ot >= 70 ? "var(--ok)" : r.ot >= 40 ? "var(--warn)" : "var(--crit)"}"></i></div><b class="num">${r.ot}%</b></div></td>
+      <td class="num">${r.crit}%</td><td class="num">${sgn(r.avg)} min</td><td class="num">${sgn(r.p90)} min</td><td class="num">${sgn(r.worst)} min</td></tr>`).join("");
+}
+
+/* ================================================== PREDICTION HISTORY */
+/* Recorded days (May-Jul 2026), opened from Settings.
+ *   Replay: every train's real Colombo Fort delay (and, optionally, every train's
+ *           real delay at one main station) -> forecast vs. the recorded delay.
+ *   Manual: enter this train's Colombo Fort delay and optionally one main-station
+ *           report; the day's other trains keep their real departures. */
+const TYPE_TXT = { express: "Express", "semi-express": "Semi-express", slow: "Slow" };
+const SPLIT_TXT = { train: "training day", val: "validation day", test: "test day", mixed: "mixed" };
+
+function vtip(viz, html, ev) {
+  let t = viz.querySelector(".vtip");
+  if (!t) { t = document.createElement("div"); t.className = "vtip"; viz.appendChild(t); }
+  if (!html) { t.style.display = "none"; return; }
+  t.innerHTML = html; t.style.display = "block";
+  const r = viz.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight;
+  let x = ev.clientX - r.left + 14, y = ev.clientY - r.top + 14;
+  if (x + w > r.width) x = ev.clientX - r.left - w - 14;
+  if (y + h > r.height) y = Math.max(0, ev.clientY - r.top - h - 14);
+  t.style.left = x + "px"; t.style.top = y + "px";
+}
+
+async function renderHistory() {
+  const H = S.h;
+  try {
+    if (!H.days) {
+      H.days = await api("/api/history/days");
+      H.mode = H.mode || "replay"; H.stop = null;
+      H.date = [...H.days].reverse().find((d) => d.split === "test").date;     // latest test day
+      $("h-date").innerHTML = H.days.map((d) => `<option value="${d.date}">${dateTxt(d.date, { weekday: "short", day: "numeric", month: "short", year: "numeric" })} · ${d.trains} trains · ${SPLIT_TXT[d.split] || d.split}</option>`).join("");
+      $("h-date").onchange = () => { H.date = $("h-date").value; H.svc = null; H.res = null; renderHistory(); };
+      document.querySelectorAll('input[name="h-mode"]').forEach((r) => (r.onchange = () => { H.mode = r.value; H.res = null; renderHistory(); }));
+    }
+    $("h-date").value = H.date;
+    document.querySelector(`input[name="h-mode"][value="${H.mode}"]`).checked = true;
+    if (!H.svc || H.svc.date !== H.date) {
+      $("h-replay").innerHTML = `<div class="empty">Loading the recorded day…</div>`;
+      H.svc = { date: H.date, list: await api(`/api/services?date=${H.date}`) };
+    }
+  } catch (e) { $("h-replay").innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (S.page !== "history") return;
+  const L = H.svc.list, d = H.days.find((x) => x.date === H.date);
+  if (!L.some((s) => s.train_id === H.train)) { H.train = (L.find((s) => s.train_id === "1168") || L[0]).train_id; H.res = null; }
+  const svc = L.find((s) => s.train_id === H.train);
+  $("h-when").innerHTML = `${dateTxt(H.date, { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+    <small>${L.length} recorded trains · ${SPLIT_TXT[d.split] || d.split}${d.split === "test" ? " (not seen in training)" : ""}</small>`;
+  $("h-tabs").innerHTML = L.map((s) => `<button class="tab${s.train_id === H.train ? " on" : ""}" data-id="${esc(s.train_id)}" title="${esc(TYPE_TXT[s.type] || s.type)} · ${s.stops} stops">${esc(s.train_no)}<small style="opacity:.6;font-weight:600;margin-left:6px">${s.first_dep}</small></button>`).join("");
+  $("h-tabs").querySelectorAll(".tab").forEach((b) => (b.onclick = () => { H.train = b.dataset.id; H.res = null; renderHistory(); }));
+
+  const opts = (sel) => `<option value="">None: Colombo Fort only</option>` + svc.main_stops.map((k) =>
+    `<option value="${k}" ${+sel === k ? "selected" : ""}>S${k} ${esc(SNAME(k))}</option>`).join("");
+  if (H.stop && !svc.main_stops.includes(+H.stop)) H.stop = null;
+  if (H.mode === "replay") {
+    $("h-ctl").innerHTML = `<label>Main-station report (real delay)<select class="in" id="h-stop">${opts(H.stop)}</select></label>
+      <p class="note" style="margin:0;flex:1;min-width:240px">Every train of the day starts with its real Colombo Fort delay${H.stop ? `; every train also reports its real delay at ${esc(SNAME(H.stop))}` : ""}. Scored against the recorded delay at the later stops.</p>`;
+    $("h-stop").onchange = () => { H.stop = $("h-stop").value || null; H.res = null; renderHistory(); };
+  } else {
+    const m = H.manual || (H.manual = {});
+    $("h-ctl").innerHTML = `<label>Colombo Fort delay (min)<input class="in" id="h-s1" type="number" min="-5" max="180" step="1" value="${m.s1 ?? ""}" placeholder="e.g. 4"></label>
+      <label>Main station (optional)<select class="in" id="h-stop">${opts(m.stop)}</select></label>
+      <label>Delay there (min)<input class="in" id="h-uval" type="number" min="-5" max="180" step="1" value="${m.uval ?? ""}" placeholder="—"></label>
+      <button class="btn red" type="button" id="h-go">Forecast</button>
+      <p class="note" style="margin:0;flex:1;min-width:200px">The day's other trains keep their real departures.</p>`;
+    $("h-go").onclick = () => {
+      Object.assign(m, { s1: $("h-s1").value, stop: $("h-stop").value || null, uval: $("h-uval").value });
+      H.res = null; H.manualReq = true; renderHistory();
+    };
+    ["h-s1", "h-uval"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("h-go").click(); }));
+  }
+
+  if (!H.res) {
+    let req;
+    if (H.mode === "replay") req = api("/api/replay", { train_id: H.train, date: H.date, stop: H.stop ? +H.stop : null });
+    else {
+      const m = H.manual;
+      if (!H.manualReq || m.s1 === "" || m.s1 === undefined) {
+        $("h-kpis").innerHTML = ""; $("h-rleg").innerHTML = ""; $("h-rtbl").innerHTML = ""; $("h-rnote").innerHTML = "";
+        $("h-replay").innerHTML = `<div class="empty">Enter a Colombo Fort delay for ${esc(svc.train_no)} and press Forecast.</div>`; return;
+      }
+      if (m.stop && m.uval === "") { $("h-replay").innerHTML = `<div class="empty">Enter the delay at ${esc(SNAME(m.stop))}, or choose no main station.</div>`; return; }
+      req = api("/api/forecast", { train_id: H.train, date: H.date, s1_delay: +m.s1, update: m.stop ? { stop: +m.stop, delay: +m.uval } : null });
+    }
+    $("h-replay").innerHTML = `<div class="empty">Forecasting…</div>`;
+    try { H.res = await req; } catch (e) { $("h-replay").innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    if (S.page !== "history") return;
+  }
+  renderReplay();
+}
+
+function renderReplay() {
+  const r = S.h.res, st = r.stops, last = st[st.length - 1], manual = S.h.mode === "manual";
+  const mains = new Set(S.info?.live?.main_stops || []);
+  const pts = st.map((s) => ({ ...s, main: mains.has(s.seq), reported: s.source === "reported" ? s.forecast : null }));
+  const unit = `<small style="display:inline;font-size:14px"> min</small>`;
+  const at = r.update_stop ? `after ${esc(SNAME(r.update_stop))}` : "after Colombo Fort";
+  if (manual) {
+    $("h-kpis").innerHTML = [
+      ["Colombo Fort delay", `${sgn(r.s1_delay)}${unit}`, r.update_stop ? `and ${sgn(st.find((s) => s.seq === r.update_stop).forecast)} min at ${esc(SNAME(r.update_stop))}` : "entered", "var(--navy2)"],
+      [`Predicted at ${esc(last.station)}`, `${sgn(last.forecast)}${unit}`, `± ${f1(last.band)} · ${esc(last.source)}`, "var(--red)"],
+      ["Predicted arrival", hm(last.dep_min + last.forecast), `scheduled ${last.dep}`, "var(--navy2)"],
+      ["Recorded that day", `${sgn(last.actual)}${unit}`, `left Colombo Fort ${sgn(st[0].observed)} min`, NEUTRAL_C],
+    ].map(kpi).join("");
+  } else {
+    const sk = r.skill;
+    $("h-kpis").innerHTML = [
+      ["Model error", r.mae === null ? "—" : `${f1(r.mae)}${unit}`, `mean absolute error, ${r.n} stops ${at}`, "var(--red)"],
+      ["Carry-forward error", r.cf_mae === null ? "—" : `${f1(r.cf_mae)}${unit}`, `baseline: stays ${sgn(r.update_stop ? st.find((s) => s.seq === r.update_stop).forecast : r.s1_delay)} min late`, NEUTRAL_C],
+      ["Skill vs carry-forward", sk === null ? "—" : `${sk > 0 ? "+" : ""}${Math.round(sk * 100)}%`,
+        r.update_stop && r.s1_mae !== null ? `S1-only model on the same stops: ${f1(r.s1_mae)} min` : sk === null ? "carry-forward was exact" : sk >= 0 ? "model error lower" : "carry-forward did better on this run",
+        sk === null ? "var(--navy2)" : sk >= 0 ? "var(--ok)" : "var(--warn)"],
+      [`At ${esc(last.station)}`, `${sgn(last.actual)}${unit}`, `recorded · model said ${sgn(last.forecast)}`, "var(--navy2)"],
+    ].map(kpi).join("");
+  }
+  $("h-replay").innerHTML = lineChart(pts, { carry: st.map((s) => s.carry), actual: st.map((s) => s.actual) });
+  $("h-rleg").innerHTML = `<span><i style="background:#fff"></i>reported (input)</span><span><i style="background:var(--red)"></i>forecast</span>
+    <span><i style="background:rgba(226,35,63,.3)"></i>± test error at that station</span><span><i style="background:#3ccf8e"></i>recorded delay</span>
+    <span><i style="background:#8e98b0"></i>carry-forward</span>`;
+  $("h-rnote").innerHTML = `${esc(r.train_no)} · ${esc(TYPE_TXT[r.type] || r.type)} · ${st.length} stops · journey ${esc(r.journey)} (${SPLIT_TXT[r.split] || r.split}).`
+    + (r.update_stop ? ` Stops before ${esc(SNAME(r.update_stop))} keep the Colombo Fort forecast.` : "")
+    + ` Hidden bad records have no recorded value and are not scored.`;
+  $("h-rtbl").innerHTML = `<tr><th>#</th><th>Station</th><th>Dep</th><th>Source</th><th>Forecast</th><th>Recorded</th><th>Carry-forward</th><th>Model error</th></tr>`
+    + st.map((s) => `<tr><td class="num">${s.seq}</td><td>${esc(s.station)}</td><td class="num">${s.dep}</td><td>${srcTag(s.source)}</td>
+      <td class="num">${s.forecast === null ? "—" : `${f1(s.forecast)}${s.band ? ` ± ${f1(s.band)}` : ""}`}</td>
+      <td class="num">${f1(s.actual)}</td><td class="num">${f1(s.carry)}</td>
+      <td class="num">${s.source !== "reported" && s.forecast !== null && s.actual !== null ? f1(Math.abs(s.forecast - s.actual)) : "—"}</td></tr>`).join("");
+}
+const NEUTRAL_C = "#c5cbd8";
+
+/* =========================================================== SETTINGS */
+function ruleText() {
+  return `On time: up to ${S.cfg.ontime} min late · Delayed: over ${S.cfg.ontime} and under ${S.cfg.crit} min · Critical: ${S.cfg.crit} min or more.`;
+}
+function renderSettings() {
+  $("s-ontime").value = S.cfg.ontime; $("s-crit").value = S.cfg.crit; $("s-home").value = S.cfg.home;
+  const c = S.clock;
+  document.querySelector(`input[name="c-mode"][value="${c.mode}"]`).checked = true;
+  $("c-start").value = hm(c.start); $("c-speed").value = String(c.speed);
+  renderClockState();
+  loadAccounts();
+  const i = S.info;
+  if (i && i.loaded !== false) {
+    const td = i.test_days || [];
+    $("s-model").innerHTML = [["Architecture", `${i.architecture} · ${i.gnn_layers} GATv2 layers · ${i.heads} heads · hidden ${i.hidden}`],
+      ["S1-only model", `seed ${i.seed} · ${i.parameters?.toLocaleString()} parameters`],
+      ["Validation MAE", `${i.val_mae} min`], ["Test MAE", `${i.test_mae} min (carry-forward ${i.baselines?.["Carry-forward"]}, historical average ${i.baselines?.["Historical average"]})`],
+      ["Within ±5 min", `${i.test_within5}% of test stops`],
+      ["Live-update model", `seed ${i.live.seed} · ${i.live.parameters?.toLocaleString()} parameters · val MAE ${i.live.val_mae} · test MAE ${i.live.test_mae} min after a report`],
+      ["Main stations", (i.live.main_station_names || []).join(", ")],
+      ["Input", "departure delay at Colombo Fort; optional actual delay at a main station"],
+      ["Predicts", "departure delay at each later stop (−5 to 180 min)"],
+      ["Other trains", "only trains that left Colombo Fort earlier (causal)"],
+      ["Test days", td.length ? `${td.length} (${dateTxt(td[0], RD)} – ${dateTxt(td[td.length - 1], RD)})` : "—"],
+      ["Recorded data", `${i.n_dates} days · ${i.n_journeys} journeys · ${i.n_services} services · ${i.n_stations} stations`]]
+      .map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  }
+}
+function renderClockState() {
+  const c = S.clock;
+  $("c-state").textContent = c.mode === "demo"
+    ? `Demo clock at ${hm(nowF())}, ${c.paused ? "paused" : `running ×${c.speed}`}. Today's date stays ${dateTxt(S.date || todayISO())}.`
+    : `Following the real clock (${hm(nowF())}).`;
+  $("c-pause").textContent = c.paused ? "Resume" : "Pause";
+  $("c-pause").title = "Freeze the demo clock — trains stop moving while you explain or type in delays";
+  $("c-pause").disabled = c.mode !== "demo";
+  $("c-apply").textContent = c.mode === "demo" ? "Restart demo" : "Start demo";
+}
+document.querySelectorAll('input[name="c-mode"]').forEach((r) => (r.onchange = () => {
+  if (r.value === "live" && r.checked) { S.clock.mode = "live"; saveClock(); clockChanged(); }
+  if (r.value === "demo" && r.checked) $("c-apply").click();
+}));
+/* every demo starts from a clean slate: today's reported delays are wiped */
+$("c-apply").onclick = async () => {
+  const start = toMin($("c-start").value || "15:30"), speed = +$("c-speed").value, m = $("c-msg");
+  S.clock = { mode: "demo", start, speed, at: start, t0: Date.now(), paused: false };
+  saveClock(); S.sel = new Set(); S.focus = null; clockChanged();
+  try { setLive(await api("/api/live/clear", { date: S.date })); render();
+    m.className = "msg ok"; m.textContent = `Demo started at ${hm(start)}: today's reports cleared, every train is awaiting departure.`; }
+  catch (e) { m.className = "msg err"; m.textContent = e.message; }
+};
+$("c-speed").onchange = () => {
+  if (S.clock.mode !== "demo") return;
+  const at = nowF(); Object.assign(S.clock, { speed: +$("c-speed").value, at, t0: Date.now() }); saveClock(); clockChanged();
+};
+$("c-pause").onclick = () => {
+  const c = S.clock; if (c.mode !== "demo") return;
+  if (c.paused) Object.assign(c, { paused: false, t0: Date.now() }); else Object.assign(c, { paused: true, at: nowF() });
+  saveClock(); clockChanged();
+};
+function clockChanged() {
+  document.querySelector(`input[name="c-mode"][value="${S.clock.mode}"]`).checked = true;
+  S.touched = false; S.lastMin = -1; tick(); renderClockState();
+}
+$("c-clear").onclick = async () => {
+  const b = $("c-clear"), m = $("c-msg");
+  if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = "Click again to clear all of today's reports"; return; }
+  delete b.dataset.armed; b.textContent = "Clear today's reports";
+  try { setLive(await api("/api/live/clear", { date: S.date })); m.className = "msg ok"; m.textContent = "Cleared. Every train is back to awaiting departure."; }
+  catch (e) { m.className = "msg err"; m.textContent = e.message; }
+};
+$("s-save").onclick = () => {
+  const o = parseFloat($("s-ontime").value), c = parseFloat($("s-crit").value), m = $("s-msg");
+  if (!(o >= 0) || !(c > o)) { m.className = "msg err"; m.textContent = "Critical must be greater than the on-time limit."; return; }
+  S.cfg = { ontime: o, crit: c, home: $("s-home").value }; store.set("cfg", S.cfg);
+  m.className = "msg ok"; m.textContent = "Saved.";
+};
+$("pwform").onsubmit = async (e) => {
+  e.preventDefault(); const m = $("pw-msg");
+  if ($("pw-new").value !== $("pw-new2").value) { m.className = "msg err"; m.textContent = "New passwords do not match."; return; }
+  try {
+    await api("/api/auth/password", { current: $("pw-cur").value, new: $("pw-new").value });
+    m.className = "msg ok"; m.textContent = "Password updated."; $("pwform").reset();
+  } catch (err) { m.className = "msg err"; m.textContent = err.message; }
+};
+
+/* --------------------------------------------- accounts (administrators) */
+async function loadAccounts() {
+  if (!S.me || S.me.role !== "admin") return;
+  try { renderAccounts(await api("/api/admin/accounts")); } catch (e) { $("a-msg").className = "msg err"; $("a-msg").textContent = e.message; }
+}
+function renderAccounts(a) {
+  const when = (t) => t ? new Date(t * 1000).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+  $("a-npend").textContent = a.requests.length ? `(${a.requests.length})` : "";
+  $("a-pending").innerHTML = a.requests.map((r) => `<div class="arow" data-email="${esc(r.email)}">
+      <span class="who"><b>${esc(r.name)}</b><small>${esc(r.email)} · asked ${when(r.requested)}</small></span>
+      <button class="btn red" type="button" data-ok="user">Approve</button>
+      <button class="btn" type="button" data-ok="admin">Approve as admin</button>
+      <button class="linkbtn danger" type="button" data-no>Reject</button></div>`).join("")
+    || `<p class="note" style="margin:0">No requests waiting.</p>`;
+  $("a-users").innerHTML = a.users.map((u) => `<div class="arow" data-email="${esc(u.email)}">
+      <span class="who"><b>${esc(u.name || u.email)}</b> ${u.role === "admin" ? '<span class="chip type">admin</span>' : ""}<small>${esc(u.email)}</small></span>
+      <input class="in" type="password" placeholder="New password" autocomplete="new-password" aria-label="New password for ${esc(u.email)}">
+      <button class="btn" type="button" data-pw>Set password</button>
+      ${u.email === S.me.user ? "" : `<button class="linkbtn danger" type="button" data-rm>Remove</button>`}</div>`).join("");
+  const msg = (ok, t) => { $("a-msg").className = "msg " + (ok ? "ok" : "err"); $("a-msg").textContent = t; };
+  const enc = (row) => encodeURIComponent(row.dataset.email);
+  $("a-pending").querySelectorAll(".arow").forEach((row) => {
+    row.querySelectorAll("[data-ok]").forEach((b) => (b.onclick = async () => {
+      try { renderAccounts(await api(`/api/admin/requests/${enc(row)}`, { approve: true, role: b.dataset.ok }));
+        msg(true, `${row.dataset.email} can now sign in.`); } catch (e) { msg(false, e.message); }
+    }));
+    row.querySelector("[data-no]").onclick = async () => {
+      try { renderAccounts(await api(`/api/admin/requests/${enc(row)}`, { approve: false })); msg(true, `Request from ${row.dataset.email} rejected.`); }
+      catch (e) { msg(false, e.message); }
+    };
+  });
+  $("a-users").querySelectorAll(".arow").forEach((row) => {
+    row.querySelector("[data-pw]").onclick = async () => {
+      const inp = row.querySelector("input");
+      try { await api(`/api/admin/users/${enc(row)}/password`, { new: inp.value }); inp.value = "";
+        msg(true, `New password set for ${row.dataset.email}. Tell them to change it in Settings after signing in.`); }
+      catch (e) { msg(false, e.message); }
+    };
+    const rm = row.querySelector("[data-rm]");
+    if (rm) rm.onclick = async () => {
+      if (!rm.dataset.armed) { rm.dataset.armed = 1; rm.textContent = "Click again to remove"; return; }
+      try { renderAccounts(await api(`/api/admin/users/${enc(row)}`, undefined, "DELETE")); msg(true, `${row.dataset.email} removed.`); }
+      catch (e) { msg(false, e.message); }
+    };
+  });
+}
+async function loadCredits() {
+  try {
+    const c = await (await fetch("/static/img/trains/credits.json")).json();
+    $("credits").innerHTML = [
+      ["Login", "https://commons.wikimedia.org/wiki/File:M7_class.jpg", "M7 class", "Hafiz Issadeen", "CC BY 2.0"],
+      ...c.map((x) => [x.file.replace(".jpg", ""), x.url, x.title, x.author, x.license])]
+      .map(([k, u, t, a, l]) => `<dt>${esc(k)}</dt><dd><a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a> — ${esc(a)}, ${esc(l)}</dd>`).join("");
+  } catch { /* credits are informational */ }
+}
+
+/* =============================================================== init */
+(async function init() {
+  S.date = todayISO();
+  /* every sign-in opens a fresh Demo clock at its start time (15:30, ×10
+     unless changed in Settings); Live is one click away in Settings.
+     Reloading while signed in keeps the current mode; a demo that never
+     started or has run past the evening services starts again. */
+  { const c = S.clock;
+    let fresh = false;
+    try { fresh = localStorage.getItem("slrdf.signedin") === "1"; localStorage.removeItem("slrdf.signedin"); } catch { /* private mode */ }
+    if (fresh) Object.assign(c, { mode: "demo", paused: false });
+    if (c.mode === "demo" && (fresh || (!c.paused && (!c.t0 || nowF() >= 21 * 60)))) {
+      Object.assign(c, { at: c.start, t0: Date.now() }); saveClock();
+    } }
+  tick(); setInterval(tick, 1000);
+  api("/api/auth/me").then((m) => {
+    S.me = m; $("whoami").textContent = "· " + (m.name || m.user);
+    $("s-user").textContent = m.name ? `${m.name} (${m.user})` : m.user;
+    $("acctcard").hidden = m.role !== "admin";
+    if (S.page === "settings") loadAccounts();
+  }).catch(() => {});
+  loadCredits();
+  S.page = PAGES[location.hash.slice(1)] ? location.hash.slice(1) : S.cfg.home;
+  try {
+    S.info = await api("/api/info");
+    if (!S.info.loaded) { $("banner").textContent = `Model bundle not loaded: ${S.info.error}`; setPage(S.page); return; }
+    [S.route, S.hist, S.line] = await Promise.all([api("/api/route"), api("/api/history"),
+      fetch("/static/data/line.json").then((r) => r.json()).catch(() => null)]);
+    initAddForm();
+    setLive(await api(`/api/live?date=${S.date}`));
+    initSearch();
+    S.lastMin = nowMin();
+    setPage(S.page);
+  } catch (e) { $("banner").textContent = e.message; }
+})();

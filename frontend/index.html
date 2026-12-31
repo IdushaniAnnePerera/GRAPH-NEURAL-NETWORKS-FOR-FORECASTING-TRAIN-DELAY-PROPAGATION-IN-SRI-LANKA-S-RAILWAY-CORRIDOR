@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLR Delay Forecaster</title>
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<style>
+  :root{
+    --bg:#060b1a; --bg2:#0a1430; --panel:#0d1733; --panel2:#111e42;
+    --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.14);
+    --ink:#ffffff; --ink2:#d6dbe7; --muted:#8e98b0; --dim:#5d6782;
+    --red:#e2233f; --red2:#c8102e; --red3:#8f0b1f; --red-soft:rgba(226,35,63,.14);
+    --navy:#1e3a8a; --navy2:#2a4bb0;
+    --ok:#3ccf8e; --warn:#f5a524; --crit:#ff4d5e;
+    --side:248px; --side-c:76px; --r:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+    background:radial-gradient(50vw 40vw at 100% 0%,rgba(30,58,138,.35),transparent 70%),
+               radial-gradient(40vw 40vw at 0% 100%,rgba(200,16,46,.12),transparent 70%)}
+  button,input,select{font:inherit;color:inherit}
+  a{color:inherit}
+  .num{font-variant-numeric:tabular-nums}
+
+  /* ---------------- shell ---------------- */
+  .app{display:grid;grid-template-columns:var(--side) 1fr;min-height:100vh;
+    transition:grid-template-columns .22s ease}
+  .app.collapsed{grid-template-columns:var(--side-c) 1fr}
+
+  .side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;
+    background:linear-gradient(180deg,#0b1430,#070c1d);border-right:1px solid var(--line);
+    padding:18px 12px;overflow:hidden;z-index:30}
+  .brand{display:flex;align-items:center;gap:12px;padding:4px 8px 22px;white-space:nowrap}
+  .logo{flex:none;width:40px;height:40px;border-radius:11px;display:grid;place-items:center;
+    background:linear-gradient(145deg,var(--red),var(--red3));box-shadow:0 8px 18px -8px var(--red)}
+  .brand b{display:block;font-size:15px;letter-spacing:.02em}
+  .brand small{display:block;color:var(--muted);font-size:11.5px}
+  .nav{display:flex;flex-direction:column;gap:4px}
+  .nav a{display:flex;align-items:center;gap:14px;padding:11px 14px;border-radius:11px;
+    text-decoration:none;color:var(--ink2);white-space:nowrap;position:relative;
+    transition:background .15s,color .15s}
+  .nav a svg{flex:none}
+  .nav a:hover{background:rgba(255,255,255,.05);color:#fff}
+  .nav a.on{background:linear-gradient(90deg,rgba(226,35,63,.22),rgba(226,35,63,.04));color:#fff}
+  .nav a.on::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;
+    border-radius:3px;background:var(--red)}
+  .side .grow{flex:1}
+  .side-foot{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding-top:12px}
+  .sbtn{display:flex;align-items:center;gap:14px;padding:10px 14px;border-radius:11px;
+    background:none;border:0;color:var(--muted);cursor:pointer;white-space:nowrap;width:100%;text-align:left}
+  .sbtn:hover{background:rgba(255,255,255,.05);color:#fff}
+  .sbtn svg{flex:none;transition:transform .22s}
+  .app.collapsed .lbl{opacity:0;pointer-events:none}
+  .app.collapsed .collapse svg{transform:rotate(180deg)}
+  .lbl{transition:opacity .15s}
+  .app.collapsed .nav a{justify-content:flex-start}
+  .app.collapsed .nav a:hover::after{content:attr(data-tip);position:fixed;left:84px;
+    padding:6px 10px;border-radius:8px;background:#000;color:#fff;font-size:12px}
+
+  .main{min-width:0;display:flex;flex-direction:column}
+  .top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+    padding:14px 28px;background:rgba(6,11,26,.82);backdrop-filter:blur(14px);
+    -webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+  .top h1{margin:0;font-size:20px;letter-spacing:-.01em}
+  .top .sub{color:var(--muted);font-size:12.5px}
+  .top .spacer{flex:1}
+  .ctl{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line2);
+    border-radius:11px;padding:6px 10px}
+  .ctl label{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+  .ctl select,.ctl input{background:transparent;border:0;outline:none;color:#fff;font-weight:600}
+  .ctl select option{background:var(--panel)}
+  .ctl input[type=time]{color-scheme:dark;width:118px}
+  .live{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line2);
+    background:transparent;border-radius:8px;padding:3px 8px;font-size:11.5px;font-weight:700;
+    letter-spacing:.06em;color:var(--muted);cursor:pointer}
+  .live.on{color:#fff;border-color:rgba(226,35,63,.6);background:var(--red-soft)}
+  .live i{width:7px;height:7px;border-radius:50%;background:var(--dim)}
+  .live.on i{background:var(--red);box-shadow:0 0 0 0 var(--red);animation:pulse 1.6s infinite}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(226,35,63,.7)}100%{box-shadow:0 0 0 8px rgba(226,35,63,0)}}
+  .burger{display:none;background:none;border:0;padding:6px;cursor:pointer;color:#fff}
+
+  .content{padding:24px 28px 40px;max-width:1500px;width:100%}
+  .page{display:none}
+  .page.on{display:block;animation:fade .25s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+  /* ---------------- shared bits ---------------- */
+  .card{background:linear-gradient(180deg,var(--panel),#0b142d);border:1px solid var(--line);
+    border-radius:var(--r);padding:18px 20px}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card .hint{margin:0 0 14px;color:var(--muted);font-size:12.5px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .stack{display:flex;flex-direction:column;gap:18px}
+  .banner{margin:0 28px;margin-top:16px;padding:10px 14px;border-radius:10px;font-size:13px;
+    background:var(--red-soft);border:1px solid rgba(226,35,63,.4);color:#ffd0d6}
+  .banner:empty{display:none}
+  .chip{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;
+    font-size:11px;font-weight:700;letter-spacing:.03em;white-space:nowrap}
+  .chip.ok{background:rgba(60,207,142,.14);color:var(--ok)}
+  .chip.warn{background:rgba(245,165,36,.14);color:var(--warn)}
+  .chip.crit{background:rgba(255,77,94,.16);color:var(--crit)}
+  .chip.type{background:rgba(255,255,255,.08);color:var(--ink2);text-transform:capitalize}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border-radius:10px;
+    border:1px solid var(--line2);background:var(--panel2);color:#fff;cursor:pointer;font-weight:600;font-size:13px}
+  .btn:hover{border-color:rgba(255,255,255,.3)}
+  a.btn{text-decoration:none}
+  .btn.red{background:linear-gradient(135deg,var(--red),var(--red3));border-color:transparent}
+  .btn:disabled{opacity:.5;cursor:default}
+  .empty{color:var(--muted);padding:30px;text-align:center}
+  svg text{font-family:inherit}
+
+  /* ---------------- summary ---------------- */
+  .kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px;margin-bottom:18px}
+  .kpi{position:relative;overflow:hidden;padding:16px 18px;border-radius:var(--r);
+    background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line)}
+  .kpi::after{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--k,var(--navy2))}
+  .kpi span{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600}
+  .kpi b{display:block;font-size:30px;font-weight:750;letter-spacing:-.03em;margin-top:6px;line-height:1.1}
+  .kpi small{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+  .split{display:flex;height:10px;border-radius:999px;overflow:hidden;background:rgba(255,255,255,.06);margin:6px 0 10px}
+  .split i{display:block;height:100%}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+
+  table{width:100%;border-collapse:collapse}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;
+    text-align:left;padding:8px 10px;border-bottom:1px solid var(--line2);white-space:nowrap}
+  td{padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+  tr.click{cursor:pointer}
+  tr.click:hover td{background:rgba(255,255,255,.03)}
+  .tno{font-weight:750;font-size:15px}
+  .route{color:var(--ink2);font-size:12.5px}
+  .route small{color:var(--muted)}
+  .bar{position:relative;height:8px;border-radius:999px;background:rgba(255,255,255,.06);min-width:120px}
+  .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:999px}
+  .bar em{position:absolute;top:-3px;height:14px;border-left:2px solid rgba(255,255,255,.45);
+    border-right:2px solid rgba(255,255,255,.45);opacity:.6}
+  .scroll-x{overflow-x:auto}
+
+  /* ---------------- trains ---------------- */
+  .toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  .toolbar .grow,.rbar .grow{flex:1}
+  .tsearch{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin-bottom:16px;padding:14px;
+    border:1px solid var(--line);border-radius:var(--r);background:var(--panel)}
+  .sbox{position:relative;display:flex;flex-direction:column;gap:5px;font-size:11.5px;font-weight:700;
+    letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+  .sbox svg{position:absolute;left:11px;bottom:11px;color:var(--dim);pointer-events:none}
+  .sbox .in{padding-left:34px;min-width:170px;text-transform:none;letter-spacing:0;font-weight:500}
+  .tbox.other{cursor:default}
+  .tbox.other:hover{transform:none}
+  .subh{margin:14px 0 8px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2)}
+  .arow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
+  .arow .who{flex:1;min-width:180px}
+  .arow .who small{display:block;color:var(--muted)}
+  .arow .in{width:170px;padding:5px 8px}
+  .tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+  .tbox{all:unset;box-sizing:border-box;cursor:pointer;display:flex;flex-direction:column;
+    border-radius:16px;overflow:hidden;background:#fff;color:#0b1020;
+    border:2px solid #fff;box-shadow:0 10px 24px -14px rgba(0,0,0,.8);
+    transition:transform .14s,box-shadow .14s,background .18s,border-color .18s;min-height:300px}
+  .tbox:hover{transform:translateY(-3px);box-shadow:0 18px 30px -14px rgba(0,0,0,.9)}
+  .tbox:focus-visible{outline:3px solid #fff;outline-offset:3px}
+  .tbox.sel{background:linear-gradient(160deg,var(--red),var(--red3));color:#fff;border-color:var(--red)}
+  .tbox .ph{position:relative;height:130px;background:#000 center/cover no-repeat}
+  .tbox .ph::after{content:"";position:absolute;inset:0;
+    background:linear-gradient(180deg,transparent 40%,rgba(0,0,0,.55))}
+  .tbox .badge{position:absolute;left:10px;top:10px;z-index:1;padding:3px 10px;border-radius:999px;
+    font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;background:#fff;color:#0b1020}
+  .tbox.sel .badge{background:#000;color:#fff}
+  .tbox .tick{position:absolute;right:10px;top:10px;z-index:1;width:26px;height:26px;border-radius:50%;
+    display:grid;place-items:center;background:rgba(255,255,255,.9);color:var(--red2);
+    opacity:0;transform:scale(.6);transition:.18s}
+  .tbox.sel .tick{opacity:1;transform:none}
+  .tbox .st{position:absolute;left:10px;bottom:9px;z-index:1;color:#fff;font-size:12px;font-weight:700;
+    display:flex;align-items:center;gap:6px;text-shadow:0 1px 4px #000}
+  .tbox .st i{width:8px;height:8px;border-radius:50%;background:#bbb}
+  .tbox .st.run i{background:#3ccf8e;animation:pulse2 1.6s infinite}
+  @keyframes pulse2{0%{box-shadow:0 0 0 0 rgba(60,207,142,.8)}100%{box-shadow:0 0 0 7px rgba(60,207,142,0)}}
+  .tbox .bd{padding:14px 16px 16px;display:flex;flex-direction:column;gap:10px;flex:1}
+  .tbox .no{font-size:28px;font-weight:800;letter-spacing:-.02em;line-height:1}
+  .tbox .no small{font-size:12px;font-weight:600;opacity:.65;margin-left:6px;letter-spacing:0}
+  .leg{display:grid;grid-template-columns:14px 1fr auto;column-gap:10px;row-gap:2px;align-items:center;font-size:13px}
+  .leg .dot{width:10px;height:10px;border-radius:50%;border:2px solid currentColor}
+  .leg .dot.end{background:currentColor}
+  .leg .ln{grid-column:1;justify-self:center;width:2px;height:14px;background:currentColor;opacity:.35}
+  .leg b{font-weight:700}
+  .leg .tm{font-weight:800;font-variant-numeric:tabular-nums}
+  .tbox .pred{margin-top:auto;display:flex;justify-content:space-between;align-items:center;
+    padding-top:10px;border-top:1px dashed rgba(0,0,0,.15);font-size:12px}
+  .tbox.sel .pred{border-top-color:rgba(255,255,255,.3)}
+  .tbox .pred b{font-size:15px}
+  .tbox .pred .pdel{font-size:12px;font-weight:600;opacity:.8;margin-left:4px}
+
+  .detail{margin-top:22px}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+  .tab{padding:7px 14px;border-radius:999px;border:1px solid var(--line2);background:transparent;
+    color:var(--ink2);cursor:pointer;font-weight:700}
+  .tab.on{background:var(--red);border-color:var(--red);color:#fff}
+  .stats{display:flex;gap:26px;flex-wrap:wrap;margin-bottom:12px}
+  .stats div b{display:block;font-size:20px;font-weight:750}
+  .stats div span{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+  .whatif{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:14px;
+    border-top:1px solid var(--line)}
+  .whatif label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted);
+    text-transform:uppercase;letter-spacing:.05em}
+  .in{width:90px;padding:8px 10px;border-radius:9px;background:var(--bg);border:1px solid var(--line2);color:#fff}
+  .in:focus{outline:none;border-color:var(--red)}
+  .stoptbl{max-height:320px;overflow:auto;margin-top:12px;border:1px solid var(--line);border-radius:10px}
+  .stoptbl th{position:sticky;top:0;background:var(--panel)}
+  .stoptbl td,.stoptbl th{padding:7px 10px;font-size:12.5px}
+  .stoptbl tr.seed td{color:var(--muted)}
+
+  /* ---------------- map ---------------- */
+  .maplay{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:18px}
+  .mlist h4{margin:14px 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted)}
+  .mlist h4:first-child{margin-top:0}
+  .mrow{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:9px;
+    background:rgba(255,255,255,.03);margin-bottom:6px;font-size:13px}
+  .mrow.sel{background:var(--red-soft);box-shadow:inset 3px 0 0 var(--red)}
+
+  /* ---------------- settings ---------------- */
+  .form{display:grid;gap:14px;max-width:460px}
+  .form label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);font-weight:600}
+  .form .in{width:100%}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .note{font-size:12.5px;color:var(--muted)}
+  .msg{font-size:13px;padding:8px 12px;border-radius:9px;display:none}
+  .msg.ok{display:block;background:rgba(60,207,142,.12);color:var(--ok)}
+  .msg.err{display:block;background:var(--red-soft);color:#ffc2ca}
+  dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0;font-size:13px}
+  dt{color:var(--muted)}
+
+  /* ---------------- live ops ---------------- */
+  .clockbtn{cursor:pointer;gap:10px;text-decoration:none}
+  .clockbtn .t{font-size:17px;font-weight:800;letter-spacing:.02em}
+  .live.demo{color:#fff;border-color:rgba(42,75,176,.8);background:rgba(42,75,176,.35)}
+  .live.demo i{background:#8fb0ff}
+  .tbox.off{opacity:.55}
+  .tbox .flag{position:absolute;right:44px;top:12px;z-index:1;padding:2px 8px;border-radius:999px;font-size:10.5px;
+    font-weight:800;letter-spacing:.05em;text-transform:uppercase;background:#0b1020;color:#fff}
+  .tbox .pred .await{font-weight:700;opacity:.75}
+  .chip.none{background:rgba(255,255,255,.08);color:var(--muted)}
+  .report{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;padding:14px;margin-bottom:14px;
+    border-radius:12px;background:rgba(226,35,63,.07);border:1px solid rgba(226,35,63,.28)}
+  .report h4{flex-basis:100%;margin:0 0 2px;font-size:13px}
+  .report label{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--ink2)}
+  .report label small{color:var(--muted);font-size:11px}
+  .dhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+  .dhead .tno{font-size:22px}
+  .dhead .grow{flex:1}
+  .days{display:inline-flex;gap:3px}
+  .days button{all:unset;cursor:pointer;width:24px;height:24px;border-radius:7px;display:grid;place-items:center;
+    font-size:11px;font-weight:700;background:rgba(255,255,255,.06);color:var(--muted)}
+  .days button.on{background:var(--red);color:#fff}
+  .days button:focus-visible{outline:2px solid #fff}
+  .switch{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700}
+  .switch i{width:34px;height:20px;border-radius:999px;background:rgba(255,255,255,.15);position:relative;transition:.15s}
+  .switch i::after{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:.15s}
+  .switch.on i{background:var(--ok)}
+  .switch.on i::after{left:17px}
+  .switch:focus-visible i{outline:2px solid #fff;outline-offset:2px}
+  .addcard summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px}
+  .addcard summary::-webkit-details-marker{display:none}
+  .addcard summary .plus{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;
+    background:linear-gradient(135deg,var(--red),var(--red3));font-size:18px;line-height:1}
+  .addcard[open] summary .plus{transform:rotate(45deg)}
+  .addgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0 12px}
+  .addgrid label,.fld{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);font-weight:600}
+  .addgrid .in,.fld .in{width:100%}
+  select.in{appearance:auto}
+  .in[type=time]{color-scheme:dark}
+  .stations{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:6px;margin:8px 0 12px}
+  .stations label{display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:9px;cursor:pointer;
+    background:rgba(255,255,255,.04);border:1px solid var(--line);font-size:12.5px;color:var(--ink2)}
+  .stations label:has(input:checked){background:var(--red-soft);border-color:rgba(226,35,63,.5);color:#fff}
+  .stations input{accent-color:var(--red)}
+  .stations small{margin-left:auto;color:var(--dim);font-size:10.5px}
+  .preview{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 12px}
+  .preview span{font-size:12px;padding:4px 9px;border-radius:8px;background:rgba(255,255,255,.05)}
+  .preview b{font-variant-numeric:tabular-nums}
+  dialog.ed{width:min(760px,calc(100vw - 32px));max-height:calc(100vh - 40px);padding:0;border:1px solid var(--line2);
+    border-radius:16px;background:var(--panel);color:#fff}
+  dialog.ed::backdrop{background:rgba(2,5,14,.7);backdrop-filter:blur(3px)}
+  .ed .eh{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
+  .ed .eh h3{margin:0;font-size:16px;flex:1}
+  .ed .eb{padding:14px 20px;overflow:auto;max-height:calc(100vh - 220px)}
+  .ed .ef{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:14px 20px;border-top:1px solid var(--line)}
+  .ed .ef .grow{flex:1}
+  .ed table td{padding:5px 8px}
+  .ed tr.off td{color:var(--dim)}
+  .ed .in{width:128px;padding:5px 8px}
+  .ed .in:disabled{opacity:.35}
+  .seg{display:inline-flex;border:1px solid var(--line2);border-radius:10px;overflow:hidden}
+  .seg label{padding:7px 12px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--muted)}
+  .seg input{display:none}
+  .seg label:has(input:checked){background:var(--red);color:#fff}
+  .ttbl td{font-size:13px}
+  .linkbtn{all:unset;cursor:pointer;color:#8fb0ff;font-weight:600;font-size:12.5px}
+  .linkbtn:hover{text-decoration:underline}
+  .linkbtn.danger{color:#ff9aa6}
+
+  /* ---------------- responsive ---------------- */
+  @media (max-width:1280px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  /* real map */
+  #map{height:620px;border-radius:12px;overflow:hidden;background:#0a1430;z-index:0}
+  #map .leaflet-tile-pane{filter:invert(1) hue-rotate(185deg) brightness(.8) contrast(.95) saturate(.55)}
+  #map .leaflet-control-attribution{background:rgba(6,11,26,.75);color:#8e98b0}
+  #map .leaflet-control-attribution a{color:#d6dbe7}
+  .leaflet-tooltip.stn{background:rgba(6,11,26,.82);color:#d6dbe7;border:0;box-shadow:none;border-radius:6px;padding:2px 7px;font-size:11px}
+  .leaflet-tooltip.stn.major{color:#fff;font-weight:700;font-size:12px}
+  .leaflet-tooltip.stn small{display:block;font-weight:400;color:#8e98b0;font-size:10px}
+  .leaflet-tooltip.stn::before{display:none}
+  .tmk{position:relative}
+  .tmk i{position:absolute;inset:0;border-radius:50%;background:var(--red);border:3px solid #fff;box-shadow:0 0 0 4px rgba(226,35,63,.35)}
+  .tmk span{position:absolute;left:22px;top:-4px;white-space:nowrap;background:var(--red);color:#fff;font-weight:800;font-size:12px;
+    padding:3px 8px;border-radius:7px;box-shadow:0 4px 12px rgba(0,0,0,.4)}
+  .tmk span small{font-weight:600;opacity:.85;margin-left:6px}
+  .rbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:18px;padding:14px 16px;border:1px solid var(--line);
+    border-radius:14px;background:var(--panel)}
+  @media (max-width:700px){#map{height:440px}}
+  @media (max-width:1100px){.grid2,.maplay{grid-template-columns:1fr}.addgrid{grid-template-columns:1fr 1fr}}
+  @media (max-width:900px){
+    .app,.app.collapsed{grid-template-columns:1fr}
+    .side{position:fixed;left:0;top:0;bottom:0;width:var(--side);transform:translateX(-100%);
+      transition:transform .22s}
+    .app.navopen .side{transform:none;box-shadow:0 0 0 100vmax rgba(0,0,0,.55)}
+    .app.collapsed .lbl{opacity:1}
+    .collapse{display:none !important}
+    .burger{display:block}
+    .top{position:static}
+    .top,.content{padding-left:16px;padding-right:16px}
+    .banner{margin-left:16px;margin-right:16px}
+    .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
+
+  /* ---------------- prediction history ---------------- */
+  .hbar{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;margin-bottom:16px}
+  .hbar label{display:flex;flex-direction:column;gap:5px;font-size:11.5px;font-weight:700;letter-spacing:.05em;
+    text-transform:uppercase;color:var(--muted)}
+  .hbar .in{width:auto;min-width:220px;text-transform:none;letter-spacing:0;font-weight:500}
+  .hwhen{font-size:15px;font-weight:700}
+  .hwhen small{display:block;font-size:12px;font-weight:500;color:var(--muted)}
+  .hk{grid-template-columns:repeat(4,minmax(0,1fr))!important;margin:12px 0 14px!important}
+  .vleg{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--ink2);margin-top:10px}
+  .vleg span{display:inline-flex;align-items:center;gap:7px}
+  .vleg svg{flex:none}
+  .viz{position:relative}
+  .viz svg{width:100%;height:auto;display:block}
+  .vtip{position:absolute;pointer-events:none;z-index:5;min-width:170px;padding:9px 11px;border-radius:10px;
+    background:#0a1129;border:1px solid var(--line2);box-shadow:0 10px 24px -10px #000;font-size:12px;
+    line-height:1.45;display:none}
+  .vtip b{font-size:13px}
+  .vtip .r{display:flex;justify-content:space-between;gap:14px}
+  .vtip .r span{color:var(--muted)}
+  .vals{margin-top:12px}
+  .vals summary{cursor:pointer;color:var(--muted);font-size:12.5px}
+  .vals td,.vals th{padding:6px 8px;font-size:12.5px}
+  @media (max-width:900px){.hk{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+  .hctl{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:4px 0 6px}
+  .hctl label{display:flex;flex-direction:column;gap:5px;font-size:11.5px;font-weight:700;letter-spacing:.05em;
+    text-transform:uppercase;color:var(--muted)}
+  .hctl .in{width:auto;min-width:120px;text-transform:none;letter-spacing:0;font-weight:500}
+
+  /* ---------------- reports & sources ---------------- */
+  .report .rgrp{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;flex:1 1 360px}
+  .report .rgrp.off{opacity:.55}
+  .report select.in{width:auto;min-width:170px}
+  .reps{display:flex;gap:6px;flex-wrap:wrap;flex-basis:100%}
+  .reps .rep{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 10px;border-radius:999px;
+    background:rgba(255,255,255,.07);font-size:12px}
+  .report .msg{flex-basis:100%}
+  .src{display:inline-block;padding:1px 8px;border-radius:999px;font-size:10.5px;font-weight:700;letter-spacing:.03em;white-space:nowrap}
+  .src.reported{background:#fff;color:#0b1020}
+  .src.livemodel{background:rgba(226,35,63,.85);color:#fff}
+  .src.S1model{background:rgba(42,75,176,.55);color:#fff}
+  .src.passed{background:rgba(255,255,255,.08);color:var(--muted)}
+  .stoptbl tr.passed td{color:var(--muted)}
+  .stoptbl tr.mainst td:nth-child(2){font-weight:700;color:#fff}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side" id="side">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"
+             stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="14" rx="3"/>
+          <path d="M5 10h14"/><circle cx="9" cy="13.5" r=".8" fill="#fff"/><circle cx="15" cy="13.5" r=".8" fill="#fff"/>
+          <path d="M8 21l2-4M16 21l-2-4"/></svg>
+      </div>
+      <div class="lbl"><b>SLR Forecaster</b><small>Main Line UP · GATv2–GRU</small></div>
+    </div>
+
+    <nav class="nav" id="nav">
+      <a href="#summary" data-page="summary" data-tip="Summary">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        <span class="lbl">Summary</span></a>
+      <a href="#trains" data-page="trains" data-tip="Trains">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="3" width="14" height="14" rx="3"/><path d="M5 10h14M8 21l2-4M16 21l-2-4"/></svg>
+        <span class="lbl">Trains</span></a>
+      <a href="#map" data-page="map" data-tip="Map">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2-6-2z"/><path d="M9 4v14M15 6v14"/></svg>
+        <span class="lbl">Map</span></a>
+      <a href="#insights" data-page="insights" data-tip="Insights">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 20h18M6 16v-5M11 16V7M16 16v-3M21 16V5"/></svg>
+        <span class="lbl">Insights</span></a>
+      <a href="#settings" data-page="settings" data-tip="Settings">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        <span class="lbl">Settings</span></a>
+    </nav>
+
+    <div class="grow"></div>
+    <div class="side-foot">
+      <button class="sbtn collapse" id="collapse" type="button" aria-label="Collapse sidebar">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 6l-6 6 6 6"/></svg>
+        <span class="lbl">Collapse</span></button>
+      <form method="post" action="/logout" style="margin:0">
+        <button class="sbtn" type="submit" id="logout">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+          <span class="lbl">Sign out <small id="whoami" style="color:var(--dim)"></small></span></button>
+      </form>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <button class="burger" id="burger" type="button" aria-label="Open menu">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+      <div>
+        <h1 id="ptitle">Summary</h1>
+        <div class="sub">Colombo Fort &rarr; Rambukkana &middot; <span id="psub">loading&hellip;</span></div>
+      </div>
+      <div class="spacer"></div>
+      <a class="ctl clockbtn" id="clockbtn" href="#settings" title="Clock settings">
+        <span class="t num" id="clk">--:--</span><span class="live on" id="clkmode" title="Real time"><i></i></span></a>
+    </header>
+    <div class="banner" id="banner"></div>
+
+    <div class="content">
+      <!-- ================= PREDICTION HISTORY ================= -->
+      <section class="page" id="page-history">
+        <div class="hbar">
+          <label>Recorded day<select class="in" id="h-date"></select></label>
+          <span class="seg"><label><input type="radio" name="h-mode" value="replay" checked>Replay</label>
+            <label><input type="radio" name="h-mode" value="manual">Manual</label></span>
+          <div class="hwhen" id="h-when"></div>
+          <div class="grow" style="flex:1"></div>
+          <a class="btn" href="#settings">&larr; Back to Settings</a>
+        </div>
+
+        <div class="card">
+          <h3>What the model forecasts vs. what was recorded</h3>
+          <div class="tabs" id="h-tabs"></div>
+          <div class="hctl" id="h-ctl"></div>
+          <div class="kpis hk" id="h-kpis"></div>
+          <div class="viz" id="h-replay"></div>
+          <div class="vleg" id="h-rleg"></div>
+          <p class="note" id="h-rnote" style="margin:10px 0 0"></p>
+          <details class="vals"><summary>Show the values as a table</summary><div class="scroll-x"><table id="h-rtbl"></table></div></details>
+        </div>
+
+      </section>
+
+      <!-- ================= SUMMARY ================= -->
+      <section class="page" id="page-summary">
+        <div class="kpis" id="kpis"></div>
+        <div class="card" style="margin-bottom:18px">
+          <h3>Service status</h3>
+          <p class="hint" id="splithint"></p>
+          <div class="split" id="split"></div>
+          <div class="legend" id="splitlegend"></div>
+        </div>
+        <div class="card">
+          <h3>Predicted delay by train</h3>
+          <div class="scroll-x"><table id="sumtbl"></table></div>
+          <p class="note" id="sumoff" style="margin:12px 0 0"></p>
+        </div>
+      </section>
+
+      <!-- ================= TRAINS ================= -->
+      <section class="page" id="page-trains">
+        <div class="tsearch" role="search" aria-label="Find trains">
+          <label class="sbox"><span>Train number</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input class="in" id="q-no" type="search" inputmode="numeric" placeholder="e.g. 1040" autocomplete="off"></label>
+          <label class="sbox"><span>Time</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <input class="in num" id="q-time" type="time"></label>
+          <label class="sbox"><span>Day</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+            <select class="in" id="q-day"></select></label>
+          <button class="btn" type="button" id="q-clear">Clear</button>
+        </div>
+        <div style="margin-bottom:14px"><b id="tcount"></b> <span class="note" id="tnote"></span></div>
+        <div class="tgrid" id="tgrid"></div>
+
+        <details class="card addcard" id="addcard" style="margin-top:22px">
+          <summary><span class="plus">+</span>Add a new train</summary>
+          <p class="hint" style="margin:10px 0 0">An UP service (Colombo Fort &rarr; Rambukkana) departing between 14:50 and 20:05.
+            Times are drafted from typical running times; adjust them later with <em>Edit stops &amp; times</em>.</p>
+          <div class="addgrid">
+            <label>Train number<input class="in" id="n-no" maxlength="10" placeholder="e.g. 1180" autocomplete="off"></label>
+            <label>Type<select class="in" id="n-type"><option value="slow">Slow</option>
+              <option value="semi-express">Semi-express</option><option value="express">Express</option></select></label>
+            <label>Departure time<input class="in" type="time" id="n-dep" value="17:30"></label>
+            <label>Runs<select class="in" id="n-runs"><option value="today">Today only</option>
+              <option value="daily">Every day</option><option value="pick">Chosen weekdays</option></select></label>
+          </div>
+          <div id="n-dayswrap" style="display:none;margin-bottom:12px"><span class="note" style="margin-right:10px">Weekdays</span><span class="days" id="n-days"></span></div>
+          <div class="note">Stopping stations <b id="n-count"></b> &middot;
+            <button class="linkbtn" type="button" id="n-all">all stations</button> &middot;
+            <button class="linkbtn" type="button" id="n-main">main stations</button> &middot;
+            <button class="linkbtn" type="button" id="n-none">clear</button></div>
+          <div class="stations" id="n-stations"></div>
+          <div class="note">Drafted timetable</div>
+          <div class="preview" id="n-preview"><span>Choose at least 4 stations.</span></div>
+          <div class="msg" id="n-msg"></div>
+          <button class="btn red" type="button" id="n-add" style="margin-top:8px">Add train</button>
+        </details>
+
+        <div class="card detail" id="detail">
+          <h3>Selected trains</h3>
+          <p class="hint">Enter the departure delay at Colombo Fort: the model forecasts every later stop at once, using only trains that left before it.
+            When the train's actual delay is reported at a main station (Ragama, Gampaha, Veyangoda, Mirigama, Polgahawela), the live-update model re-forecasts the stops after it.</p>
+          <div class="tabs" id="dtabs"></div>
+          <div id="dbody"></div>
+        </div>
+
+        <div class="card" style="margin-top:22px">
+          <h3>Timetable &amp; running days</h3>
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <button class="btn" type="button" id="tt-reset">Restore recorded schedule</button>
+            <span class="note" id="tt-state"></span></div>
+          <div class="scroll-x"><table class="ttbl" id="ttbl"></table></div>
+        </div>
+
+        <dialog class="ed" id="editor">
+          <div class="eh"><h3 id="ed-title"></h3><button class="btn" type="button" id="ed-x" aria-label="Close">&times;</button></div>
+          <div class="eb">
+            <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+              <span class="note">Apply to</span>
+              <span class="seg"><label><input type="radio" name="ed-scope" value="day" checked><span id="ed-today">Today only</span></label>
+                <label><input type="radio" name="ed-scope" value="permanent">Permanent timetable</label></span>
+            </div>
+            <p class="note" style="margin:0 0 10px">Untick a station to skip it. Times are the scheduled arrival and departure at that station.</p>
+            <table id="ed-tbl"></table>
+          </div>
+          <div class="ef"><div class="msg" id="ed-msg" style="flex-basis:100%"></div>
+            <button class="linkbtn danger" type="button" id="ed-reset">Restore recorded timetable</button>
+            <div class="grow"></div>
+            <button class="btn" type="button" id="ed-cancel">Cancel</button><button class="btn red" type="button" id="ed-save">Save</button></div>
+        </dialog>
+      </section>
+
+      <!-- ================= MAP ================= -->
+      <section class="page" id="page-map">
+        <div class="maplay">
+          <div class="card">
+            <h3>Line position at <span id="maptime"></span></h3>
+            <p class="hint">Where each train is expected to be on the real track, using the timetable plus its forecast delay.
+              Click a train to open it.</p>
+            <div id="map"></div>
+            <p class="note" id="mapempty" style="margin:10px 0 0"></p>
+          </div>
+          <div class="card mlist" id="mlist"></div>
+        </div>
+      </section>
+
+      <!-- ================= INSIGHTS ================= -->
+      <section class="page" id="page-insights">
+        <div class="rbar"><div><b>Today's insight report</b></div>
+          <div class="grow"></div><span class="msg" id="i-msg"></span>
+          <button class="btn" type="button" id="i-csv">Download CSV</button>
+          <button class="btn red" type="button" id="i-pdf">Download PDF</button></div>
+        <div class="kpis" id="ikpis" style="grid-template-columns:repeat(4,minmax(0,1fr))"></div>
+        <div class="grid2">
+          <div class="card"><h3>Punctuality trend</h3>
+            <div id="trend"></div></div>
+          <div class="card"><h3>Delay hotspots</h3>
+            <p class="hint">Sections where trains lose the most time, average minutes gained per run (recorded days).</p>
+            <div id="hot"></div></div>
+          <div class="card"><h3>Delay by service type</h3>
+            <p class="hint">Delay at the final stop: today's forecast vs. the recorded average.</p>
+            <div id="bytype"></div></div>
+          <div class="card"><h3>Forecast error by station</h3>
+            <p class="hint">Measured test error (MAE) at each station: from the Colombo Fort delay only, and after a main-station report.</p>
+            <div id="conf"></div></div>
+        </div>
+        <div class="card" style="margin-top:18px"><h3>Service reliability</h3>
+          <div class="scroll-x"><table id="reltbl"></table></div></div>
+      </section>
+
+      <!-- ================= SETTINGS ================= -->
+      <section class="page" id="page-settings">
+        <div class="grid2">
+          <div class="card" id="democard"><h3>Clock &amp; demo mode</h3>
+            <div class="form">
+              <span class="seg"><label><input type="radio" name="c-mode" value="live">Live (real time)</label>
+                <label><input type="radio" name="c-mode" value="demo">Demo clock</label></span>
+              <div class="row2">
+                <label>Demo starts at<input class="in" type="time" id="c-start" value="15:30"></label>
+                <label>Speed<select class="in" id="c-speed"><option value="1">&times;1 real speed</option><option value="2">&times;2</option>
+                  <option value="5">&times;5</option><option value="10">&times;10</option><option value="20">&times;20</option>
+                  <option value="30">&times;30</option><option value="60">&times;60 (1 h per minute)</option></select></label>
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap">
+                <button class="btn red" type="button" id="c-apply">Start demo</button>
+                <button class="btn" type="button" id="c-pause">Pause</button></div>
+              <div class="note" id="c-state"></div>
+              <div style="border-top:1px solid var(--line);padding-top:12px">
+                <button class="btn" type="button" id="c-clear">Clear today's reports</button>
+                <div class="msg" id="c-msg" style="margin-top:8px"></div></div>
+            </div></div>
+
+          <div class="card"><h3>Delay thresholds</h3>
+            <div class="form">
+              <div class="row2">
+                <label>On time up to (min)<input class="in" type="number" id="s-ontime" min="0" max="60"></label>
+                <label>Critical from (min)<input class="in" type="number" id="s-crit" min="1" max="200"></label>
+              </div>
+              <label>Open on page<select class="in" id="s-home">
+                <option value="summary">Summary</option><option value="trains">Trains</option>
+                <option value="map">Map</option><option value="insights">Insights</option></select></label>
+              <div class="msg" id="s-msg"></div>
+              <div><button class="btn red" id="s-save" type="button">Save settings</button></div>
+            </div></div>
+
+          <div class="card"><h3>Change password</h3>
+            <p class="hint">Signed in as <b id="s-user"></b>.</p>
+            <form class="form" id="pwform">
+              <label>Current password<input class="in" type="password" id="pw-cur" autocomplete="current-password" required></label>
+              <label>New password<input class="in" type="password" id="pw-new" autocomplete="new-password" required>
+                <small class="note" style="text-transform:none;letter-spacing:0;font-weight:400">At least 8 characters, upper and lower case, a number and a symbol.</small></label>
+              <label>Repeat new password<input class="in" type="password" id="pw-new2" autocomplete="new-password" required></label>
+              <div class="msg" id="pw-msg"></div>
+              <div><button class="btn red" type="submit">Update password</button></div>
+            </form></div>
+
+          <div class="card" id="acctcard" hidden><h3>Accounts</h3>
+            <h4 class="subh">Waiting for approval <span class="note" id="a-npend"></span></h4>
+            <div id="a-pending"></div>
+            <h4 class="subh">Accounts</h4>
+            <div id="a-users"></div>
+            <div class="msg" id="a-msg"></div></div>
+
+          <div class="card"><h3>Prediction history</h3>
+            <p class="hint">Replay the recorded days (May–July 2026) with their real delays, or try a Colombo Fort delay and a main-station report yourself.</p>
+            <a class="btn red" href="#history">Open prediction history</a></div>
+
+          <div class="card"><h3>Model</h3><p class="hint">The deployed forecaster.</p><dl id="s-model"></dl></div>
+
+          <div class="card"><h3>Photo credits</h3>
+            <p class="hint">Wikimedia Commons, used under their licences.</p>
+            <dl id="credits"></dl></div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script src="/static/app.js?v=1"></script>
+<script src="/static/report.js?v=1"></script>
+</body>
+</html>
