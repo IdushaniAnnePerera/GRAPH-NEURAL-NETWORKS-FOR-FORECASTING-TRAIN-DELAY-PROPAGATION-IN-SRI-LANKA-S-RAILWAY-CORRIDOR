@@ -384,7 +384,7 @@ class Ops:
                 train_id=t["id"], train_no=t["train_no"], type=t["type"], days=t["days"],
                 record=(self.base.get(t["id"]) or {}).get("record"),
                 custom=bool(t.get("custom")), image=t.get("image"), runs=t["runs"],
-                changed_today=t["changed_today"], edited=self._edited(t),
+                changed_today=t["changed_today"], edited=self._edited(self.tt[t["id"]]),
                 origin=stops[0]["station"], terminus=last["station"],
                 sched_start=stops[0]["dep"], sched_end=last["arr"],
                 start_min=stops[0]["dep_min"], end_min=last["arr_min"],
