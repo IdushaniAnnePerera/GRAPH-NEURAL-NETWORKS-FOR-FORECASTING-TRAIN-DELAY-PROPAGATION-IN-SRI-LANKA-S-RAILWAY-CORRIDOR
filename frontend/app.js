@@ -389,13 +389,12 @@ function renderDetail() {
       <span><i style="background:#fff"></i>reported</span><span><i style="background:var(--red)"></i>forecast</span>
       <span><i style="background:rgba(226,35,63,.3)"></i>± measured error (test MAE at that station)</span>
       <span><i style="background:#8e98b0"></i>carry-forward (latest report kept)</span></div>` : ""}
-    <div class="stoptbl"><table><tr><th>#</th><th>Station</th><th>Arr</th><th>Dep</th><th>Delay</th><th>±</th><th>Source</th><th>Expected arr</th><th>Expected dep</th></tr>
+    <div class="stoptbl"><table><tr><th>#</th><th>Station</th><th>Arr</th><th>Dep</th><th>Delay</th><th>±</th><th>Source</th><th>Expected dep</th></tr>
       ${st.map((s) => { const d = s.reported ?? s.forecast;
         return `<tr class="${s.source === "passed" ? "passed" : ""}${s.main ? " mainst" : ""}"><td>${s.seq}</td><td>${esc(s.station)}</td><td class="num">${s.arr}</td><td class="num">${s.dep}</td>
         <td class="num">${d === null ? "—" : sgn(d)}</td>
         <td class="num">${s.band ? "±" + f1(s.band) : ""}</td><td>${s.reported !== null ? srcTag("reported") : srcTag(s.source)}</td>
-        <td class="num">${d === null ? "" : hm(s.arr_min + d)}</td><td class="num">${d === null ? "" : hm(s.dep_min + d)}</td></tr>`; }).join("")}</table></div>
-    ${t.has_forecast ? `<p class="note" style="margin:8px 0 0">Expected arrival = scheduled arrival + predicted departure delay · Expected departure = scheduled departure + predicted departure delay.</p>` : ""}`;
+        <td class="num">${d === null ? "" : hm(s.dep_min + d)}</td></tr>`; }).join("")}</table></div>`;
   if ($("dchart")) $("dchart").innerHTML = lineChart(st);
 
   const msg = (e) => { $("d-msg").className = "msg err"; $("d-msg").textContent = e.message; };

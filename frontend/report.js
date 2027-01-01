@@ -47,18 +47,18 @@ function reportCSV() {
   add();
   add("TRAINS");
   add("Train", "Type", "From", "Departs", "To", "Scheduled arrival", "Colombo Fort delay (min)", "Latest main-station report",
-    "Delay there (min)", "Forecast based on", "Predicted delay at final stop (min)", "+/- (min)", "Expected arrival", "Status");
+    "Delay there (min)", "Forecast based on", "Predicted delay at final stop (min)", "+/- (min)", "Status");
   D.trains.forEach(({ t, s1, upd, arrival, status }) => add(t.train_no, t.type, t.origin, t.sched_start, t.terminus, t.sched_end,
     signed(s1), upd ? upd.station : "", upd ? signed(upd.reported) : "",
     t.has_forecast ? (t.live_update ? `${t.last_reported_at} report` : "Colombo Fort delay") : "",
-    signed(t.predicted_final), num(t.band_final), arrival === null ? "" : hm(arrival), status));
+    signed(t.predicted_final), num(t.band_final), status));
   add();
   add("STOP-BY-STOP FORECAST (trains with a forecast)");
-  add("Train", "Stop no", "Station", "Scheduled arrival", "Scheduled departure", "Delay (min)", "+/- (min)", "Source", "Expected arrival", "Expected departure");
+  add("Train", "Stop no", "Station", "Scheduled arrival", "Scheduled departure", "Delay (min)", "+/- (min)", "Source", "Expected departure");
   D.trains.filter(({ t }) => t.has_forecast).forEach(({ t }) => t.stops.forEach((s) => {
     const d = s.reported ?? s.forecast;
     add(t.train_no, s.seq, s.station, s.arr, s.dep, signed(d), num(s.band), src(s),
-      d === null ? "" : hm(s.arr_min + d), d === null ? "" : hm(s.dep_min + d));
+      d === null ? "" : hm(s.dep_min + d));
   }));
   add();
   add("DELAY BY TRAIN TYPE (today)");
